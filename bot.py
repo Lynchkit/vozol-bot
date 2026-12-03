@@ -72,7 +72,7 @@ PROOF_REQUIRED_DELIVERY_METHODS = {
     "rub", "dollar", "euro", "uah", "iban", "crypto",
 }
 
-BOT_VERSION = "2026.12.03-preorder-cart-and-photo-broadcast-v57"
+BOT_VERSION = "2026.12.03-customer-points-v58"
 GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
 # Search context for this Alanya delivery shop; the customer's original text is retained.
 DELIVERY_SEARCH_CONTEXT = os.getenv("DELIVERY_SEARCH_CONTEXT", "Alanya, Antalya, Türkiye").strip()
@@ -215,6 +215,8 @@ cursor_init.execute("PRAGMA table_info(orders)")
 order_columns = {row[1] for row in cursor_init.fetchall()}
 for column_name, column_type in (
     ("points_spent", "INTEGER DEFAULT 0"),
+    ("points_balance_before", "INTEGER"),
+    ("points_balance_after", "INTEGER"),
     ("points_earned", "INTEGER DEFAULT 0"),
     ("promo_code", "TEXT"),
     ("promo_discount", "INTEGER DEFAULT 0"),
@@ -231,26 +233,43 @@ for column_name, column_type in (
             f"ALTER TABLE orders ADD COLUMN {column_name} {column_type}"
         )
 
-# Ручные начисления привязаны к заказу и сохраняются отдельным журналом.
-# Уникальный ID исходного сообщения защищает баланс от повторной обработки
-# одного и того же ответа администратора.
-cursor_init.execute("""
-    CREATE TABLE IF NOT EXISTS manual_point_credits (
-        credit_id         INTEGER PRIMARY KEY AUTOINCREMENT,
-        order_id          INTEGER NOT NULL,
-        chat_id           INTEGER NOT NULL,
-        admin_id          INTEGER NOT NULL,
-        points            INTEGER NOT NULL CHECK(points > 0),
-        source_chat_id    INTEGER NOT NULL,
-        source_message_id INTEGER NOT NULL,
-        created_at        TEXT NOT NULL,
-        UNIQUE(source_chat_id, source_message_id)
-    )
-""")
-cursor_init.execute(
-    "CREATE INDEX IF NOT EXISTS idx_manual_point_credits_order "
-    "ON manual_point_credits(order_id, created_at)"
-)
+# Older releases recorded positive order credits in this table. Keep their IDs and
+# Telegram message keys when extending the ledger to debits, reservations and accounts.
+def migrate_manual_points(connection):
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        columns = {r[1] for r in connection.execute("PRAGMA table_info(manual_point_credits)")}
+        legacy = bool(columns) and "reservation_id" not in columns
+        if legacy:
+            connection.execute("ALTER TABLE manual_point_credits RENAME TO manual_point_credits_v57")
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS manual_point_credits (
+                credit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id INTEGER, reservation_id INTEGER,
+                chat_id INTEGER NOT NULL, admin_id INTEGER NOT NULL,
+                points INTEGER NOT NULL CHECK(typeof(points) = 'integer' AND points != 0),
+                source_chat_id INTEGER NOT NULL, source_message_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                CHECK(order_id IS NULL OR reservation_id IS NULL),
+                UNIQUE(source_chat_id, source_message_id)
+            )""")
+        if legacy:
+            fields = "credit_id,order_id,chat_id,admin_id,points,source_chat_id,source_message_id,created_at"
+            connection.execute(f"INSERT INTO manual_point_credits ({fields}) SELECT {fields} FROM manual_point_credits_v57")
+            connection.execute("DROP TABLE manual_point_credits_v57")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_manual_point_credits_order "
+                           "ON manual_point_credits(order_id, created_at)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_manual_points_reservation "
+                           "ON manual_point_credits(reservation_id) WHERE reservation_id IS NOT NULL")
+
+
+migrate_manual_points(conn_init)
+cursor_init.execute("""CREATE TABLE IF NOT EXISTS admin_point_prompts (
+    chat_id INTEGER NOT NULL, admin_id INTEGER NOT NULL, prompt_message_id INTEGER NOT NULL,
+    scope TEXT NOT NULL CHECK(scope IN ('user','order','reservation')), target_id INTEGER NOT NULL,
+    customer_id INTEGER NOT NULL, card_message_id INTEGER NOT NULL, direction INTEGER NOT NULL CHECK(direction IN (-1,1)),
+    PRIMARY KEY(chat_id, admin_id)
+)""")
 
 # Незавершённая корзина хранится отдельно от оперативного состояния бота.
 # Поэтому redeploy/restart Railway не уничтожает выбранные пользователем товары.
@@ -601,6 +620,8 @@ if not inventory_view or "preorder_reservation_lines" not in inventory_view[0]:
         COMMIT;
     """)
 reservation_columns = {row[1] for row in cursor_init.execute("PRAGMA table_info(preorder_reservations)")}
+if "rendered_points" not in {r[1] for r in cursor_init.execute("PRAGMA table_info(preorder_group_cards)")}:
+    cursor_init.execute("ALTER TABLE preorder_group_cards ADD COLUMN rendered_points INTEGER")
 if "contact" not in reservation_columns:
     cursor_init.execute("ALTER TABLE preorder_reservations ADD COLUMN contact TEXT")
 if "contact_message_id" not in reservation_columns:
@@ -759,8 +780,6 @@ user_data = {}  # структура объяснялась ранее
 
 # Ввод ручного начисления начинается кнопкой в карточке заказа. Состояние
 # краткоживущее: после рестарта достаточно снова нажать кнопку.
-pending_manual_point_credits = {}
-pending_manual_point_credits_lock = threading.RLock()
 
 # Черновик публикации живёт только до отправки либо отмены. Сам выбранный чат
 # хранится в SQLite и поэтому не теряется после redeploy Railway.
@@ -772,25 +791,12 @@ _bot_username_cache = None
 def save_user_cart(chat_id: int) -> None:
     """Сохраняет текущую корзину пользователя в SQLite."""
     cart = user_data.get(chat_id, {}).get("cart", [])
-    conn_local = get_db_connection()
-    cursor_local = conn_local.cursor()
-    cursor_local.execute(
-        """
-        INSERT INTO user_carts (chat_id, items_json, updated_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT(chat_id) DO UPDATE SET
-            items_json = excluded.items_json,
-            updated_at = excluded.updated_at
-        """,
-        (
-            chat_id,
-            json.dumps(cart, ensure_ascii=False),
-            datetime.datetime.utcnow().isoformat(),
-        ),
-    )
-    conn_local.commit()
-    cursor_local.close()
-    conn_local.close()
+    with preorder_db() as db:
+        db.execute(
+            """INSERT INTO user_carts (chat_id, items_json, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(chat_id) DO UPDATE SET items_json=excluded.items_json, updated_at=excluded.updated_at""",
+            (chat_id, json.dumps(cart, ensure_ascii=False), datetime.datetime.utcnow().isoformat()),
+        )
 # 6.2 Декоратор для гарантированной инициализации
 def ensure_user(handler):
     def wrapper(message_or_call, *args, **kwargs):
@@ -1477,25 +1483,39 @@ def delivery_admin_status(row: dict, receipts: dict) -> str:
     return '\n'.join(lines) if len(lines) > 1 else ''
 
 
-def order_card_points_text(text: str, total: int) -> str:
-    """One cumulative, ledger-backed line; never add points while rendering."""
-    text = re.sub(r'\n\n🎁 Начислено баллов: (?:<b>)?\d+(?:</b>)?(?=\n\n|$)', '', text).rstrip()
-    if total <= 0:
-        return text
-    section = f'\n\n🎁 Начислено баллов: <b>{int(total)}</b>'
-    result = text + section
-    if len(result.encode('utf-16-le')) > 8000:
-        # Reserve space for the credit even on a Telegram-length order card.
+def order_card_points_text(text, row):
+    # Telegram may return an already-rendered card, including the older credit footer.
+    text = re.sub(r'\n\n🎁 Начислено баллов: (?:<b>)?\d+(?:</b>)?(?=\n\n|$)', '', text)
+    text = re.sub(r'\n\n🎁 Баллы покупателя\nДо заказа: (?:-?\d+|нет данных)\nСписано на заказ: \d+'
+                  r'(?:\n(?:Начислено за покупку|После оформления|Начислено вручную|Снято вручную|'
+                  r'Баланс при обновлении): -?\d+)*', '', text).rstrip()
+    before, after = row.get("points_balance_before"), row.get("points_balance_after")
+    spent, earned = int(row.get("points_spent") or 0), int(row.get("points_earned") or 0)
+    added, removed = int(row.get("manual_added") or 0), int(row.get("manual_removed") or 0)
+    current = row.get("customer_points")
+    lines = ["🎁 Баллы покупателя", f"До заказа: {before if before is not None else 'нет данных'}",
+             f"Списано на заказ: {spent}"]
+    if earned:
+        lines.append(f"Начислено за покупку: {earned}")
+    if after is not None:
+        lines.append(f"После оформления: {after}")
+    if added:
+        lines.append(f"Начислено вручную: {added}")
+    if removed:
+        lines.append(f"Снято вручную: {removed}")
+    if current is not None and (current != after or added or removed):
+        lines.append(f"Баланс при обновлении: {current}")
+    section = "\n\n" + "\n".join(lines)
+    if len((text + section).encode('utf-16-le')) > 8000:
         plain = html.unescape(re.sub(r'<[^>]+>', '', text))
-        room = max(0, 3900 - len(section.encode('utf-16-le')) // 2)
-        plain = plain.encode('utf-16-le')[:room * 2].decode('utf-16-le', errors='ignore')
-        result = html.escape(plain.rstrip()) + '…' + section
-    return result
+        room = 3900 - len(section.encode('utf-16-le')) // 2
+        text = html.escape(plain.encode('utf-16-le')[:room * 2].decode('utf-16-le', errors='ignore').rstrip()) + '…'
+    return text + section
 
 
 def delivery_admin_card_text(row: dict, receipts: dict) -> str:
     if row.get('final_html') is not None:
-        return order_card_points_text(row['final_html'], int(row.get('manual_points_total') or 0))
+        return order_card_points_text(row['final_html'], row)
     status = delivery_admin_status(row, receipts) if row.get('state') is not None else ''
     section = '\n\n' + status if status else ''
     result = row['body_html'] + section
@@ -1508,7 +1528,7 @@ def delivery_admin_card_text(row: dict, receipts: dict) -> str:
         if len(units) > limit * 2:
             plain = units[:limit * 2].decode('utf-16-le', errors='ignore').rstrip() + '…'
         result = html.escape(plain) + section
-    return order_card_points_text(result, int(row.get('manual_points_total') or 0))
+    return order_card_points_text(result, row)
 
 
 def delivery_completed_card_text(order_id: int, current_html: str) -> str:
@@ -1551,7 +1571,7 @@ def delivery_admin_cards_tick(order_id: int | None = None) -> None:
                 'LEFT JOIN delivery_tracking d ON d.order_id = c.order_id '
                 "WHERE c.chat_id = ? AND ((o.order_status = 'omw' AND d.state != 'stopped' AND c.final_html IS NULL) "
                 "OR (o.order_status = 'delivered' AND c.final_html IS NOT NULL) "
-                "OR (o.order_status = 'active' AND c.final_html IS NULL AND EXISTS "
+                "OR (o.order_status IN ('active','omw') AND c.final_html IS NULL AND EXISTS "
                 "(SELECT 1 FROM manual_point_credits p WHERE p.order_id = c.order_id))) "
                 'AND c.disabled = 0 AND c.next_attempt_at <= ? AND c.edit_lease_until <= ? '
                 'AND (? IS NULL OR c.order_id = ?) ORDER BY c.next_attempt_at, c.order_id',
@@ -1570,15 +1590,18 @@ def delivery_admin_cards_tick(order_id: int | None = None) -> None:
                     conn.execute('BEGIN IMMEDIATE')
                     now = time.time()
                     raw = conn.execute(
-                        'SELECT c.*, d.*, o.order_status, '
-                        '(SELECT COALESCE(SUM(p.points), 0) FROM manual_point_credits p '
-                        'WHERE p.order_id = c.order_id) AS manual_points_total FROM delivery_admin_cards c '
+                        'SELECT c.*, d.*, o.order_status, o.points_balance_before, o.points_balance_after, '
+                        'o.points_spent, o.points_earned, (SELECT COALESCE(u.points,0) FROM users u '
+                        'WHERE u.chat_id=o.chat_id) AS customer_points, '
+                        '(SELECT SUM(p.points) FROM manual_point_credits p WHERE p.order_id=c.order_id AND p.points>0) AS manual_added, '
+                        '(SELECT -SUM(p.points) FROM manual_point_credits p WHERE p.order_id=c.order_id AND p.points<0) AS manual_removed '
+                        'FROM delivery_admin_cards c '
                         'LEFT JOIN delivery_tracking d ON d.order_id = c.order_id '
                         'JOIN orders o ON o.order_id = c.order_id '
                         "WHERE c.order_id = ? AND c.chat_id = ? AND ((o.order_status = 'omw' "
                         "AND d.state != 'stopped' AND c.final_html IS NULL) "
                         "OR (o.order_status = 'delivered' AND c.final_html IS NOT NULL) "
-                        "OR (o.order_status = 'active' AND c.final_html IS NULL AND EXISTS "
+                        "OR (o.order_status IN ('active','omw') AND c.final_html IS NULL AND EXISTS "
                         "(SELECT 1 FROM manual_point_credits p WHERE p.order_id = c.order_id))) AND c.disabled = 0 "
                         'AND c.next_attempt_at <= ? AND c.edit_lease_until <= ?',
                         (current_id, GROUP_CHAT_ID, now, now),
@@ -1594,10 +1617,7 @@ def delivery_admin_cards_tick(order_id: int | None = None) -> None:
                     else:
                         markup = (types.InlineKeyboardMarkup.de_json(row['keyboard_json'])
                                   if row['keyboard_json'] != 'null' else types.InlineKeyboardMarkup())
-                        if not any(button.get('callback_data') == f'credit_points|{current_id}'
-                                   for buttons in markup.to_dict().get('inline_keyboard', [])
-                                   for button in buttons):
-                            markup.add(order_points_button(current_id))
+                        update_order_point_buttons(markup, current_id)
                     keyboard_json = delivery_keyboard_json(markup)
                     if keyboard_json != row['keyboard_json']:
                         conn.execute(
@@ -1863,14 +1883,10 @@ def delivery_group_message_ready(message: dict, row: dict | None, now: float) ->
         if row and message['message_id'] == row['group_order_message_id']:
             return False
         if message['kind'] == 'points_prompt':
-            # Keep the current input prompt. Replaced, completed and orphaned
-            # (after a restart) prompts are removed by the same retry queue.
-            with pending_manual_point_credits_lock:
-                return not any(
-                    p.get('prompt_chat_id') == message['chat_id']
-                    and p.get('prompt_message_id') == message['message_id']
-                    for p in pending_manual_point_credits.values()
-                )
+            # The current prompt survives restarts. Completed and superseded prompts can be removed.
+            with preorder_db() as db:
+                return db.execute("SELECT 1 FROM admin_point_prompts WHERE chat_id=? AND prompt_message_id=?",
+                                  (message['chat_id'], message['message_id'])).fetchone() is None
         return True
     if message['kind'] == 'cancelled_order_card':
         return message['order_id'] is not None and (row is None or row['state'] == 'stopped')
@@ -3169,21 +3185,27 @@ def admin_order_keyboard(
         text=text,
         callback_data=f"payment_menu|{order_id}",
     ))
-    kb.add(order_points_button(order_id))
+    kb.row(*point_buttons("order", order_id))
     return kb
 
 
-def order_points_button(order_id: int) -> types.InlineKeyboardButton:
-    return types.InlineKeyboardButton(
-        text="🎁 Начислить баллы",
-        callback_data=f"credit_points|{order_id}",
-    )
+def point_buttons(scope, target_id):
+    return (types.InlineKeyboardButton("➕ Начислить баллы", callback_data=f"bal:{scope}:{target_id}:add"),
+            types.InlineKeyboardButton("➖ Снять баллы", callback_data=f"bal:{scope}:{target_id}:sub"))
+
+
+def update_order_point_buttons(markup, order_id):
+    buttons = point_buttons("order", order_id)
+    actions = {f"credit_points|{order_id}", *(b.callback_data for b in buttons)}
+    rows = [[b for b in row if b.callback_data not in actions] for row in markup.keyboard]
+    markup.keyboard = [row for row in rows if row]
+    markup.row(*buttons)
 
 
 def delivered_order_keyboard(order_id: int) -> types.InlineKeyboardMarkup:
     """Ручное начисление остаётся доступным после завершения доставки."""
     kb = types.InlineKeyboardMarkup(row_width=1)
-    kb.add(order_points_button(order_id))
+    kb.row(*point_buttons("order", order_id))
     return kb
 
 
@@ -3223,89 +3245,71 @@ def customer_order_keyboard(
 
 
 class ManualPointCreditError(Exception):
-    """Ожидаемая ошибка ручного начисления баллов."""
+    """Операция с балансом не может быть выполнена."""
 
 
-def apply_manual_point_credit(
-    order_id: int,
-    expected_chat_id: int,
-    amount: int,
-    admin_id: int,
-    source_chat_id: int,
-    source_message_id: int,
-) -> tuple[int, int]:
-    """Атомарно начисляет баллы и возвращает (chat_id, новый баланс)."""
+def point_account(db, scope, target_id, card_message_id=None):
+    customer_id = target_id
+    if scope == "order":
+        link = db.execute("""SELECT o.chat_id, COALESCE(o.order_group_message_id, c.message_id) AS message_id
+            FROM orders o LEFT JOIN delivery_admin_cards c ON c.order_id=o.order_id
+            WHERE o.order_id=? AND COALESCE(o.order_status,'active') IN ('active','omw','delivered')""",
+                          (target_id,)).fetchone()
+        if not link:
+            raise ManualPointCreditError("order_not_found")
+    elif scope == "reservation":
+        link = db.execute("""SELECT r.chat_id, g.message_id FROM preorder_reservations r
+            JOIN preorder_group_cards g ON g.reservation_id=r.id AND g.group_id=?
+            WHERE r.id=? AND r.status IN ('reserved','ready','collected')""", (GROUP_CHAT_ID, target_id)).fetchone()
+        if not link:
+            raise ManualPointCreditError("reservation_not_found")
+    elif scope != "user":
+        raise ManualPointCreditError("invalid_target")
+    if scope != "user":
+        if card_message_id is not None and link["message_id"] != card_message_id:
+            raise ManualPointCreditError("invalid_target")
+        customer_id = link["chat_id"]
+    account = db.execute("""SELECT chat_id, username, first_name, last_name, COALESCE(points,0) AS points
+        FROM users WHERE chat_id=?""", (customer_id,)).fetchone()
+    if not account:
+        raise ManualPointCreditError("user_not_found")
+    return account
+
+
+def apply_point_adjustment(db, scope, target_id, customer_id, delta, admin_id, source_chat_id, source_message_id,
+                           card_message_id=None):
+    """Called inside BEGIN IMMEDIATE, shared with the checkout balance transaction."""
+    if not is_owner(admin_id):
+        raise ManualPointCreditError("invalid_target")
+    if type(delta) is not int or not 0 < abs(delta) <= 2**63 - 1:
+        raise ManualPointCreditError("invalid_amount")
+    if db.execute("SELECT 1 FROM manual_point_credits WHERE source_chat_id=? AND source_message_id=?",
+                  (source_chat_id, source_message_id)).fetchone():
+        raise ManualPointCreditError("already_processed")
+    account = point_account(db, scope, target_id, card_message_id)
+    if account["chat_id"] != customer_id:
+        raise ManualPointCreditError("order_changed")
+    balance = int(account["points"]) + delta
+    if delta < 0 and balance < 0:
+        raise ManualPointCreditError("insufficient")
+    if balance > 2**63 - 1:
+        raise ManualPointCreditError("overflow")
+    db.execute("""INSERT INTO manual_point_credits
+        (order_id,reservation_id,chat_id,admin_id,points,source_chat_id,source_message_id,created_at)
+        VALUES (?,?,?,?,?,?,?,?)""", (target_id if scope == "order" else None,
+                  target_id if scope == "reservation" else None, customer_id, admin_id, delta,
+                  source_chat_id, source_message_id, utc_now_iso()))
+    db.execute("UPDATE users SET points=? WHERE chat_id=?", (balance, customer_id))
+    return customer_id, balance
+
+
+def apply_manual_point_credit(order_id, expected_chat_id, amount, admin_id, source_chat_id, source_message_id):
+    """Compatibility entry point for existing positive order credits."""
     if amount <= 0:
         raise ManualPointCreditError("invalid_amount")
-
-    connection = get_db_connection()
-    cursor = connection.cursor()
-    try:
-        cursor.execute("BEGIN IMMEDIATE")
-        cursor.execute(
-            "SELECT chat_id FROM orders WHERE order_id = ?",
-            (order_id,),
-        )
-        order_row = cursor.fetchone()
-        if not order_row:
-            raise ManualPointCreditError("order_not_found")
-
-        customer_chat_id = int(order_row[0])
-        if customer_chat_id != int(expected_chat_id):
-            raise ManualPointCreditError("order_changed")
-
-        cursor.execute(
-            "SELECT points FROM users WHERE chat_id = ?",
-            (customer_chat_id,),
-        )
-        user_row = cursor.fetchone()
-        if not user_row:
-            raise ManualPointCreditError("user_not_found")
-
-        cursor.execute(
-            """
-            INSERT INTO manual_point_credits (
-                order_id, chat_id, admin_id, points,
-                source_chat_id, source_message_id, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                order_id,
-                customer_chat_id,
-                admin_id,
-                amount,
-                source_chat_id,
-                source_message_id,
-                utc_now_iso(),
-            ),
-        )
-        cursor.execute(
-            "UPDATE users SET points = points + ? WHERE chat_id = ?",
-            (amount, customer_chat_id),
-        )
-        if cursor.rowcount != 1:
-            raise ManualPointCreditError("user_not_found")
-        cursor.execute(
-            "SELECT points FROM users WHERE chat_id = ?",
-            (customer_chat_id,),
-        )
-        balance_row = cursor.fetchone()
-        if not balance_row:
-            raise ManualPointCreditError("user_not_found")
-        new_balance = int(balance_row[0] or 0)
-        connection.commit()
-        return customer_chat_id, new_balance
-    except sqlite3.IntegrityError as exc:
-        connection.rollback()
-        if "source_chat_id" in str(exc) or "UNIQUE constraint failed" in str(exc):
-            raise ManualPointCreditError("already_processed") from exc
-        raise
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        cursor.close()
-        connection.close()
+    with preorder_db(write=True) as db:
+        return apply_point_adjustment(db, "order", order_id, expected_chat_id, amount, admin_id,
+                                      source_chat_id, source_message_id)
 
 
 def payment_methods_keyboard(order_id: int) -> types.InlineKeyboardMarkup:
@@ -3322,7 +3326,7 @@ def payment_methods_keyboard(order_id: int) -> types.InlineKeyboardMarkup:
         text="⬅️ Назад к управлению заказом",
         callback_data=f"payment_back|{order_id}",
     ))
-    kb.add(order_points_button(order_id))
+    kb.row(*point_buttons("order", order_id))
     return kb
 
 
@@ -3455,6 +3459,262 @@ def broadcast_message_to_users(source_chat_id: int, source_message_id: int) -> t
     cursor_local.close()
     conn_local.close()
     return sent, failed
+
+
+POINT_ERRORS = {
+    "order_not_found": "Заказ закрыт или удалён.",
+    "reservation_not_found": "Бронь закрыта или удалена.",
+    "invalid_target": "Эта кнопка устарела. Откройте нужную карточку.",
+    "order_changed": "Покупатель в карточке изменился. Откройте её заново.",
+    "user_not_found": "Аккаунт покупателя не найден в базе бота.",
+    "overflow": "Эта сумма превышает допустимый баланс.",
+    "invalid_amount": "Введите целое количество баллов.",
+}
+
+
+def account_title(row):
+    name = " ".join(v for v in (row["first_name"], row["last_name"]) if v)
+    nick = (row["username"] or "").lstrip("@")
+    return " · ".join(v for v in (("@" + nick) if nick else None, name, f"ID {row['chat_id']}") if v)
+
+
+def admin_balance_card(chat_id, row, notice=None, call=None):
+    kb = types.InlineKeyboardMarkup()
+    kb.row(*point_buttons("user", row["chat_id"]))
+    text = f"<b>{html.escape(account_title(row))}</b>\n🎁 Баланс: <b>{row['points']}</b> баллов"
+    if notice:
+        text += "\n\n" + html.escape(notice)
+    render_inline_screen(chat_id, text, kb, call, allow_media_edit=False)
+
+
+def dismiss_private_point_prompt(chat_id):
+    with preorder_db() as db:
+        db.execute("DELETE FROM admin_point_prompts WHERE chat_id=? AND admin_id=?", (chat_id, chat_id))
+
+
+def lookup_customer_points(chat_id, query=""):
+    init_user(chat_id)
+    dismiss_private_point_prompt(chat_id)
+    user_data[chat_id]["edit_phase"] = "points_lookup"
+    query = query.strip()
+    if not query:
+        kb = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+        kb.add("⬅️ Back")
+        return bot.send_message(chat_id, "Введите Telegram-ник покупателя, например @username, или его Telegram ID.",
+                                reply_markup=kb)
+    nick = query.removeprefix("@")
+    with preorder_db() as db:
+        if query.isascii() and query.isdecimal() and len(query) <= 19 and int(query) <= 2**63 - 1:
+            hits = db.execute("SELECT chat_id FROM users WHERE chat_id=?", (int(query),)).fetchall()
+        elif re.fullmatch(r"[A-Za-z0-9_]{1,32}", nick):
+            hits = db.execute("""SELECT chat_id FROM users WHERE LTRIM(TRIM(username),'@')=? COLLATE NOCASE
+                ORDER BY chat_id LIMIT 11""", (nick,)).fetchall()
+        else:
+            return bot.send_message(chat_id, "Введите ник в формате @username или числовой Telegram ID.")
+        matches = [point_account(db, "user", r["chat_id"]) for r in hits]
+    if not matches:
+        return bot.send_message(chat_id, "Покупатель не найден. Проверьте ник или введите Telegram ID.")
+    if len(matches) == 1:
+        return admin_balance_card(chat_id, matches[0])
+    kb = types.InlineKeyboardMarkup()
+    for row in matches[:10]:
+        kb.row(types.InlineKeyboardButton(account_title(row), callback_data=f"bal:open:{row['chat_id']}"))
+    return bot.send_message(chat_id, "Этот ник сохранён у нескольких покупателей. Выберите по имени и ID "
+                            "или введите точный Telegram ID.", reply_markup=kb)
+
+
+@bot.message_handler(commands=["balance"])
+def cmd_customer_balance(message):
+    if message.chat.type != "private" or not is_owner(message.from_user.id):
+        return
+    args = (message.text or "").split(maxsplit=1)
+    clear_preorder_draft(message.chat.id)
+    init_user(message.chat.id)
+    for flag in ("wait_for_points", "wait_for_contact", "wait_for_address", "wait_for_comment", "wait_for_promo"):
+        user_data[message.chat.id][flag] = False
+    lookup_customer_points(message.chat.id, args[1] if len(args) == 2 else "")
+
+
+def point_context(scope, target_id):
+    if scope == "order":
+        return f" · заказ №{target_id}"
+    if scope == "reservation":
+        return f" · бронь №{target_id}"
+    return ""
+
+
+def send_point_prompt(chat_id, admin_id, scope, target_id, card_id, direction, previous_id=None, error=None):
+    with preorder_db() as db:
+        account = point_account(db, scope, target_id, card_id)
+    verb = "начислить" if direction == 1 else "снять"
+    heading = html.escape(account_title(account)) + point_context(scope, target_id)
+    text = (f"<b>{heading}</b>\n🎁 Баланс: <b>{account['points']}</b> баллов.\n\n"
+            f'<a href="tg://user?id={admin_id}">Администратор</a>, сколько баллов {verb}?\n'
+            "Ответьте целым числом. Для отмены введите 0.")
+    if error:
+        text = html.escape(error) + "\n\n" + text
+    opts = dict(reply_to_message_id=card_id, reply_markup=types.ForceReply(selective=True, input_field_placeholder="Количество баллов"))
+    if scope == "user":
+        prompt = bot.send_message(chat_id, text, **opts)
+    else:
+        prompt = delivery_group_send(target_id if scope == "order" else None, text, "points_prompt", **opts)
+    with preorder_db(write=True) as db:
+        if previous_id is None:
+            db.execute("""INSERT INTO admin_point_prompts
+                (chat_id,admin_id,prompt_message_id,scope,target_id,customer_id,card_message_id,direction)
+                VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(chat_id,admin_id) DO UPDATE SET
+                prompt_message_id=excluded.prompt_message_id,scope=excluded.scope,target_id=excluded.target_id,
+                customer_id=excluded.customer_id,card_message_id=excluded.card_message_id,direction=excluded.direction
+                WHERE excluded.prompt_message_id>admin_point_prompts.prompt_message_id""",
+                       (chat_id, admin_id, prompt.message_id, scope, target_id, account["chat_id"], card_id, direction))
+        else:
+            db.execute("""UPDATE admin_point_prompts SET prompt_message_id=?
+                WHERE chat_id=? AND admin_id=? AND prompt_message_id=?""", (prompt.message_id, chat_id, admin_id, previous_id))
+    if scope == "user":
+        user_data[chat_id]["edit_phase"] = "points_amount"
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith(("bal:", "credit_points|"))))
+@delivery_lifecycle_guard
+def admin_point_callback(call):
+    chat = getattr(getattr(call, "message", None), "chat", None)
+    admin_id = call.from_user.id
+    if not is_owner(admin_id) or chat is None:
+        return bot.answer_callback_query(call.id, "Нет доступа", show_alert=True)
+    try:
+        if call.data.startswith("credit_points|"):
+            scope, target, action = "order", call.data.split("|", 1)[1], "add"
+        else:
+            _, scope, target, *tail = call.data.split(":")
+            action = tail[0] if len(tail) == 1 else None
+        target_id = int(target)
+        if not 0 < target_id <= 2**63 - 1:
+            raise ValueError
+        if scope in ("open", "user"):
+            if chat.type != "private" or chat.id != admin_id:
+                raise ManualPointCreditError("invalid_target")
+            init_user(admin_id)
+            if scope == "open":
+                dismiss_private_point_prompt(admin_id)
+                user_data[admin_id]["edit_phase"] = "points_lookup"
+                with preorder_db() as db:
+                    account = point_account(db, "user", target_id)
+                bot.answer_callback_query(call.id)
+                return admin_balance_card(chat.id, account, call=call)
+        elif scope not in ("order", "reservation") or chat.type not in ("group", "supergroup") or chat.id != GROUP_CHAT_ID:
+            raise ManualPointCreditError("invalid_target")
+        if action not in ("add", "sub"):
+            raise ValueError
+        if scope == "order":
+            if not delivery_remember_admin_card(target_id, call.message):
+                raise ManualPointCreditError("invalid_target")
+            if call.data.startswith("credit_points|") and call.message.reply_markup:
+                markup = types.InlineKeyboardMarkup.de_json(call.message.reply_markup.to_json())
+                update_order_point_buttons(markup, target_id)
+                delivery_edit_order_markup(chat.id, call.message.message_id, markup)
+        send_point_prompt(chat.id, admin_id, scope, target_id, call.message.message_id, 1 if action == "add" else -1)
+    except (ValueError, IndexError, ManualPointCreditError) as exc:
+        return bot.answer_callback_query(call.id, POINT_ERRORS.get(str(exc), "Эта кнопка устарела."), show_alert=True)
+    bot.answer_callback_query(call.id)
+
+
+def point_reply_matches(message, prompt):
+    if not prompt or message.message_id <= prompt["prompt_message_id"]:
+        return False
+    reply = getattr(message, "reply_to_message", None)
+    if reply is not None:
+        return reply.message_id == prompt["prompt_message_id"]
+    return message.chat.type == "private" and user_data.get(message.chat.id, {}).get("edit_phase") == "points_amount"
+
+
+def is_admin_point_reply(message):
+    if (not is_owner(message.from_user.id) or not (message.text or "").strip()
+            or message.text.startswith("/") or message.chat.id not in (message.from_user.id, GROUP_CHAT_ID)):
+        return False
+    if message.chat.type != "private" and not message.reply_to_message:
+        return False
+    with preorder_db() as db:
+        if db.execute("SELECT 1 FROM manual_point_credits WHERE source_chat_id=? AND source_message_id=?",
+                      (message.chat.id, message.message_id)).fetchone():
+            return True
+        prompt = db.execute("SELECT * FROM admin_point_prompts WHERE chat_id=? AND admin_id=?",
+                            (message.chat.id, message.from_user.id)).fetchone()
+        return point_reply_matches(message, prompt)
+
+
+@bot.message_handler(func=is_admin_point_reply, content_types=["text"])
+@delivery_lifecycle_guard
+def handle_admin_point_reply(message):
+    chat_id, admin_id = message.chat.id, message.from_user.id
+    raw = message.text.strip()
+    error = None
+    cancel = raw.casefold() in ("0", "отмена", "cancel", "❌ cancel", "⬅️ back")
+    try:
+        with preorder_db(write=True) as db:
+            prompt = db.execute("SELECT * FROM admin_point_prompts WHERE chat_id=? AND admin_id=?", (chat_id, admin_id)).fetchone()
+            if not point_reply_matches(message, prompt):
+                return
+            scope, target, buyer = prompt["scope"], prompt["target_id"], prompt["customer_id"]
+            order_id = target if scope == "order" else None
+            if not cancel:
+                try:
+                    pattern = r"\+?[0-9]{1,19}" if prompt["direction"] == 1 else r"[+-]?[0-9]{1,19}"
+                    if not re.fullmatch(pattern, raw):
+                        raise ManualPointCreditError("invalid_amount")
+                    delta = prompt["direction"] * abs(int(raw))
+                    _, balance = apply_point_adjustment(db, scope, target, buyer, delta, admin_id, chat_id,
+                                                        message.message_id, prompt["card_message_id"])
+                except ManualPointCreditError as exc:
+                    if str(exc) == "already_processed":
+                        return
+                    error = str(exc)
+            if cancel or error not in ("insufficient", "invalid_amount", "overflow"):
+                db.execute("DELETE FROM admin_point_prompts WHERE chat_id=? AND admin_id=? AND prompt_message_id=?",
+                           (chat_id, admin_id, prompt["prompt_message_id"]))
+    except sqlite3.Error:
+        return bot.send_message(chat_id, "Не удалось сохранить изменение баланса. Повторите число ответом на вопрос бота.")
+    if scope != "user":
+        delivery_remember_group_message(order_id, message.message_id, "points_reply", getattr(message, "date", None))
+    if error in ("insufficient", "invalid_amount", "overflow"):
+        reason = "Недостаточно баллов. Введите меньшую сумму." if error == "insufficient" else POINT_ERRORS[error]
+        try:
+            return send_point_prompt(chat_id, admin_id, scope, target, prompt["card_message_id"], prompt["direction"],
+                                     previous_id=prompt["prompt_message_id"], error=reason)
+        except ManualPointCreditError as exc:
+            error = str(exc)
+            with preorder_db() as db:
+                db.execute("DELETE FROM admin_point_prompts WHERE chat_id=? AND admin_id=? AND prompt_message_id=?",
+                           (chat_id, admin_id, prompt["prompt_message_id"]))
+    if scope == "user":
+        user_data.setdefault(chat_id, {})["edit_phase"] = "points_lookup"
+    if error:
+        reason = POINT_ERRORS.get(error, "Не удалось изменить баланс.")
+        return bot.send_message(chat_id, reason) if scope == "user" else delivery_group_send(order_id, reason, "points_notice")
+    if cancel and scope != "user":
+        return
+    if scope == "user":
+        with preorder_db() as db:
+            account = point_account(db, scope, target)
+        note = "Изменение отменено." if cancel else (f"Начислено: {delta}." if delta > 0 else f"Снято: {-delta}.")
+        admin_balance_card(chat_id, account, note)
+    elif scope == "order":
+        delivery_admin_cards_tick(order_id=target)
+    else:
+        sync_preorder_group_cards(target)
+    if cancel or buyer == chat_id:
+        return
+    origin_ru = {"order": f" по заказу №{target}", "reservation": f" по брони №{target}", "user": ""}[scope]
+    origin_en = {"order": f" for order #{target}", "reservation": f" for reservation #{target}", "user": ""}[scope]
+    verb_ru, verb_en = ("Начислено", "added") if delta > 0 else ("Снято", "deducted")
+    try:
+        bot.send_message(buyer, tr(buyer, f"🎁 {verb_ru}{origin_ru}: <b>{abs(delta)}</b>.\nБаланс: <b>{balance}</b> баллов.",
+                                   f"🎁 Points {verb_en}{origin_en}: <b>{abs(delta)}</b>.\nBalance: <b>{balance}</b> points."))
+    except Exception:
+        warning = "Баланс обновлён. Уведомление покупателю доставить не удалось."
+        if scope == "user":
+            bot.send_message(chat_id, warning)
+        else:
+            delivery_group_send(order_id, warning, "points_notice")
 
 
 broadcast_lock = threading.Lock()
@@ -4035,7 +4295,7 @@ def edit_action_keyboard() -> types.ReplyKeyboardMarkup:
     kb.add("🖼️ Add Category Picture")
     kb.add(PREORDER_EDIT, PREORDER_RECEIVE)
     kb.add("📦 New Supply", "MESSAGE")
-    kb.add("PROMO CREATE")
+    kb.add("PROMO CREATE", "🎁 Баллы покупателя")
     kb.add("⬅️ Back", "❌ Cancel")
     return kb
 
@@ -4952,7 +5212,8 @@ def receive_preorder_shipment(shipment_id):
 
 def preorder_reservation(db, reservation_id, viewer_id, admin):
     row = db.execute("""
-        SELECT r.*, l.category, l.model_key, l.flavor, l.flavor_json, u.username, u.first_name, u.last_name, u.last_contact
+        SELECT r.*, l.category, l.model_key, l.flavor, l.flavor_json, u.username, u.first_name, u.last_name, u.last_contact,
+               CASE WHEN u.chat_id IS NOT NULL THEN COALESCE(u.points,0) END AS account_points
           FROM preorder_reservations r JOIN preorder_lots l ON l.id=r.lot_id
           LEFT JOIN users u ON u.chat_id=r.chat_id WHERE r.id=?
     """, (reservation_id,)).fetchone()
@@ -5244,6 +5505,21 @@ def preorder_quantity_button(call, parts):
             preorder_models_screen(chat_id, True, call=call)
 
 
+def product_quantity_row(kb, quantity, available, route):
+    if available <= 1:
+        return
+    # A nonempty blank label keeps the number centred when an end button is unavailable.
+    blank = "\u2800"
+    kb.row(preorder_button("➖", route.format(quantity - 1)) if quantity > 1 else preorder_button(blank, "qty:idle"),
+           preorder_button(str(quantity), "qty:idle"),
+           preorder_button("➕", route.format(quantity + 1)) if quantity < available else preorder_button(blank, "qty:idle"))
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "qty:idle")
+def acknowledge_quantity_label(call):
+    bot.answer_callback_query(call.id)
+
+
 def preorder_quantity_screen(chat_id, lot_id, quantity, request_key, call, page=0):
     with menu_lock, preorder_db() as db:
         lot = available_preorder_lot(db, lot_id)
@@ -5260,17 +5536,11 @@ def preorder_quantity_screen(chat_id, lot_id, quantity, request_key, call, page=
     lines = catalog_flavor_details(chat_id, category, item)
     unit = accepted_price_text(chat_id, price, 1)
     lines.extend([tr(chat_id, f"Цена за штуку: <b>{unit}</b>", f"Unit price: <b>{unit}</b>"),
-                  tr(chat_id, f"Свободно для брони: {free} шт.", f"Available to reserve: {free} pcs"),
-                  tr(chat_id, f"Количество: <b>{quantity} шт.</b>", f"Quantity: <b>{quantity}</b>"),
-                  tr(chat_id, f"Сумма: <b>{format_money(price * quantity)}₺</b>",
-                     f"Total: <b>{format_money(price * quantity)}₺</b>")])
-    adjust = []
+                  tr(chat_id, f"Свободно для брони: {free} шт.", f"Available to reserve: {free} pcs")])
     if quantity > 1:
-        adjust.append(preorder_button("−1", f"po:q:{lot_id}:{quantity - 1}:{request_key}:{page}"))
-    if quantity < free:
-        adjust.append(preorder_button("+1", f"po:q:{lot_id}:{quantity + 1}:{request_key}:{page}"))
-    if adjust:
-        kb.row(*adjust)
+        lines.append(tr(chat_id, f"Сумма: <b>{format_money(price * quantity)}₺</b>",
+                        f"Total: <b>{format_money(price * quantity)}₺</b>"))
+    product_quantity_row(kb, quantity, free, f"po:q:{lot_id}:{{}}:{request_key}:{page}")
     tag = _stable_token(str(price))[:8]
     label = (tr(chat_id, "✅ Сохранить количество", "✅ Save quantity") if saved
              else tr(chat_id, "➕ Добавить в бронь", "➕ Add to reservation"))
@@ -5335,6 +5605,8 @@ def preorder_card(chat_id, row, admin, page=0):
         text += f'\n\nПокупатель: <a href="tg://user?id={row["chat_id"]}">{html.escape(name)}</a>'
         if row["username"]:
             text += " @" + html.escape(row["username"])
+        if row["account_points"] is not None:
+            text += f"\n🎁 Баланс покупателя: <b>{int(row['account_points'])}</b> баллов"
     if row["contact"]:
         text += "\n" + tr(chat_id, "Контакт: ", "Contact: ") + html.escape(row["contact"])
     elif admin and row["last_contact"]:
@@ -5405,6 +5677,8 @@ def preorder_group_keyboard(reservation_id, status, confirm=None, page=0, last=0
     suffix = f":{page}" if page else ""
     if status not in ("reserved", "ready"):
         preorder_page_arrows(kb, page, last, f"pg:page:{reservation_id}")
+        if status == "collected":
+            kb.row(*point_buttons("reservation", reservation_id))
         return kb if kb.keyboard else None
     if confirm:
         label = "Да, отменить бронь" if confirm == "cancel" else "✅ Да, товар выдан"
@@ -5415,6 +5689,7 @@ def preorder_group_keyboard(reservation_id, status, confirm=None, page=0, last=0
         kb.row(preorder_button("Отменить бронь", f"pg:askcancel:{reservation_id}{suffix}"))
         if status == "ready":
             kb.row(preorder_button("✅ Отметить выданной", f"pg:askgive:{reservation_id}{suffix}"))
+        kb.row(*point_buttons("reservation", reservation_id))
     return kb
 
 
@@ -5437,17 +5712,25 @@ def preorder_delete_group_message(group_id, message_id, replacement=None):
             raise
 
 
+# Compare the balance actually displayed with the current account. A change during an
+# in-flight Telegram edit leaves the card eligible for the next worker pass.
+PREORDER_CARD_CHANGED = """(g.rendered_status IS NOT r.status OR
+    (r.status != 'cancelled' AND g.rendered_points IS NOT
+        (SELECT COALESCE(u.points,0) FROM users u WHERE u.chat_id=r.chat_id)))"""
+
+
 def preorder_group_card_tick(reservation_id):
     token = uuid.uuid4().hex
     with preorder_db(write=True) as db:
-        job = db.execute("""SELECT g.* FROM preorder_group_cards g JOIN preorder_reservations r
-            ON r.id=g.reservation_id WHERE g.reservation_id=? AND g.rendered_status IS NOT r.status
+        job = db.execute(f"""SELECT g.* FROM preorder_group_cards g JOIN preorder_reservations r
+            ON r.id=g.reservation_id WHERE g.reservation_id=? AND {PREORDER_CARD_CHANGED}
             AND g.next_attempt_at<=?""", (reservation_id, time.time())).fetchone()
         if not job:
             return
         row = preorder_reservation(db, reservation_id, ADMIN_ID, True)
         db.execute("UPDATE preorder_group_cards SET lease_token=?,next_attempt_at=? WHERE reservation_id=?",
                    (token, time.time() + 120, reservation_id))
+    displayed_points = job["rendered_points"]
     group_id, original = job["group_id"], job["message_id"]
     notice, deadline = job["cancel_message_id"], job["cancel_delete_at"]
     rendered, next_attempt = job["rendered_status"], 0
@@ -5470,6 +5753,7 @@ def preorder_group_card_tick(reservation_id):
                 sent = bot.send_message(group_id, text, parse_mode="HTML", reply_markup=keyboard)
                 original = sent.message_id
             rendered = status
+            displayed_points = row["account_points"]
         else:
             if not notice:
                 actor = "Администратор отменил" if job["cancelled_by"] == "owner" else "Покупатель отменил"
@@ -5497,8 +5781,9 @@ def preorder_group_card_tick(reservation_id):
     finally:
         with preorder_db(write=True) as db:
             db.execute("""UPDATE preorder_group_cards SET message_id=?,cancel_message_id=?,cancel_delete_at=?,
-                rendered_status=?,next_attempt_at=?,lease_token=NULL WHERE reservation_id=? AND lease_token=?""",
-                       (original, notice, deadline, rendered, next_attempt, reservation_id, token))
+                rendered_status=?,rendered_points=?,next_attempt_at=?,lease_token=NULL
+                WHERE reservation_id=? AND lease_token=?""",
+                       (original, notice, deadline, rendered, displayed_points, next_attempt, reservation_id, token))
 
 
 def sync_preorder_group_cards(reservation_id=None):
@@ -5507,8 +5792,8 @@ def sync_preorder_group_cards(reservation_id=None):
             preorder_group_card_tick(reservation_id)
             return
         with preorder_db() as db:
-            pending = db.execute("""SELECT g.reservation_id FROM preorder_group_cards g JOIN preorder_reservations r
-                ON r.id=g.reservation_id WHERE g.rendered_status IS NOT r.status AND g.next_attempt_at<=?
+            pending = db.execute(f"""SELECT g.reservation_id FROM preorder_group_cards g JOIN preorder_reservations r
+                ON r.id=g.reservation_id WHERE {PREORDER_CARD_CHANGED} AND g.next_attempt_at<=?
                 ORDER BY g.next_attempt_at, g.reservation_id LIMIT 20""", (time.time(),)).fetchall()
         for job in pending:
             preorder_group_card_tick(job["reservation_id"])
@@ -5815,6 +6100,8 @@ def cmd_start(message):
     chat_id = message.chat.id
     init_user(chat_id)
 
+    if is_owner(chat_id):
+        dismiss_private_point_prompt(chat_id)
     # /start возвращает в меню, но не уничтожает уже собранную корзину.
     lang = user_data[chat_id].get("lang")
     existing_cart = list(user_data[chat_id].get("cart", []))
@@ -6125,55 +6412,68 @@ def catalog_flavor_details(chat_id, cat, item):
 
 
 @ensure_user
-@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith(("product|", "flavor_info|")))
+@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith(("product|", "flavor_info|", "pickqty|")))
 def handle_flavor(call):
     chat_id = call.from_user.id
     init_user(chat_id)
-    _, token = call.data.split("|", 1)
+    parts = call.data.split("|")
+    try:
+        token = parts[1]
+        quantity = int(parts[2]) if parts[0] == "pickqty" else 1
+    except (ValueError, IndexError):
+        return bot.answer_callback_query(call.id, t(chat_id, "error_invalid"), show_alert=True)
     resolved = resolve_product(token)
-    if not resolved:
-        bot.answer_callback_query(call.id, t(chat_id, "error_invalid"), show_alert=True)
-        return recover_catalog_screen(chat_id, call)
-    cat, item = resolved
-    stock = int(item.get("stock", 0))
-    if stock <= 0:
-        bot.answer_callback_query(call.id, t(chat_id, "error_out_of_stock"), show_alert=True)
+    if not resolved or int(resolved[1].get("stock", 0)) <= 0:
+        bot.answer_callback_query(call.id, t(chat_id, "error_out_of_stock" if resolved else "error_invalid"), show_alert=True)
         return recover_catalog_screen(chat_id, call)
     bot.answer_callback_query(call.id)
+    render_stock_product(chat_id, token, *resolved, quantity, call)
+
+
+def save_stock_cart_change(chat_id, new_cart):
+    data = user_data[chat_id]
+    previous = data["cart"]
+    data["cart"] = new_cart
+    try:
+        save_user_cart(chat_id)
+    except Exception:
+        data["cart"] = previous
+        raise
+    data.update({"pending_discount": 0, "pending_points_spent": 0, "wait_for_points": False,
+                 "wait_for_address": False, "wait_for_contact": False, "wait_for_comment": False})
+    clear_promo_state(data)
+
+
+def stock_selection_price(chat_id, category, flavor):
+    return next((i["price"] for i in user_data[chat_id].get("cart", [])
+                 if i["category"] == category and i["flavor"] == flavor), menu[category]["price"])
+
+
+def render_stock_product(chat_id, token, cat, item, quantity, call):
+    stock = int(item.get("stock", 0))
     in_cart = cart_quantity(chat_id, cat, item["flavor"])
-    price_all = accepted_price_text(chat_id, menu[cat]["price"], 1)
+    available = max(0, stock - in_cart)
+    quantity = min(max(1, quantity), available)
+    price = stock_selection_price(chat_id, cat, item["flavor"])
+    price_all = accepted_price_text(chat_id, price, 1)
     lines = catalog_flavor_details(chat_id, cat, item)
-    lines.extend([
-        tr(chat_id, f"Цена: <b>{price_all}</b>", f"Price: <b>{price_all}</b>"),
-        tr(chat_id, f"В наличии: {stock} шт.", f"In stock: {stock} pcs"),
-    ])
+    lines.extend([tr(chat_id, f"Цена: <b>{price_all}</b>", f"Price: <b>{price_all}</b>"),
+                  tr(chat_id, f"В наличии: {stock} шт.", f"In stock: {stock} pcs")])
     if in_cart:
         lines.append(tr(chat_id, f"В корзине: {in_cart} шт.", f"In cart: {in_cart} pcs"))
-    caption = "\n".join(lines)
-
+    if quantity > 1:
+        lines.append(tr(chat_id, f"Сумма: <b>{format_money(price * quantity)}₺</b>",
+                        f"Total: <b>{format_money(price * quantity)}₺</b>"))
     kb = types.InlineKeyboardMarkup(row_width=1)
-    kb.add(
-        types.InlineKeyboardButton(
-            text=f"➕ {t(chat_id, 'add_to_cart')}",
-            callback_data=f"cart_add|{token}"
-        ),
-        types.InlineKeyboardButton(
-            text=nav_text(chat_id, "flavors"),
-            callback_data=f"category|{category_token(cat)}"
-        )
-    )
+    product_quantity_row(kb, quantity, available, f"pickqty|{token}|{{}}")
+    if available:
+        kb.row(preorder_button(f"➕ {t(chat_id, 'add_to_cart')}", f"buy|{token}|{quantity}|{in_cart}"))
+    kb.row(preorder_button(nav_text(chat_id, "flavors"), f"category|{category_token(cat)}"))
     count, total = cart_totals(chat_id)
     if count:
-        kb.add(types.InlineKeyboardButton(
-            text=tr(
-                chat_id,
-                f"🛒 Корзина · {count} шт. · {format_money(total)}₺",
-                f"🛒 Cart · {count} pcs · {format_money(total)}₺",
-            ),
-            callback_data="view_cart"
-        ))
-
-    render_catalog_photo(chat_id, caption, kb, item.get("photo_url") or menu[cat].get("photo_url"), call)
+        kb.row(preorder_button(tr(chat_id, f"🛒 Корзина · {count} шт. · {format_money(total)}₺",
+                                  f"🛒 Cart · {count} pcs · {format_money(total)}₺"), "view_cart"))
+    render_catalog_photo(chat_id, "\n".join(lines), kb, item.get("photo_url") or menu[cat].get("photo_url"), call)
 
 
 @ensure_user
@@ -6195,61 +6495,45 @@ def handle_back_to_flavors(call):
 #   19. Callback: добавить в корзину (без изменения stock)
 # ------------------------------------------------------------------------
 @ensure_user
-@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith("cart_add|"))
+@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith(("cart_add|", "buy|")))
 def handle_add_to_cart(call):
     chat_id = call.from_user.id
     init_user(chat_id)
-    _, token = call.data.split("|", 1)
-    resolved = resolve_product(token)
-    if not resolved:
-        bot.answer_callback_query(call.id, t(chat_id, "error_invalid"), show_alert=True)
-        recover_catalog_screen(chat_id, call)
-        return
-
-    cat, item = resolved
-    stock = int(item.get("stock", 0))
-    current_qty = cart_quantity(chat_id, cat, item["flavor"])
-    if stock <= current_qty:
-        return bot.answer_callback_query(
-            call.id,
-            tr(
-                chat_id,
-                f"В корзине уже всё доступное количество: {stock} шт.",
-                f"Your cart already contains all {stock} available units.",
-            ),
-            show_alert=True,
-        )
-
+    parts = call.data.split("|")
+    try:
+        token = parts[1]
+        quantity, expected = (int(parts[2]), int(parts[3])) if parts[0] == "buy" else (1, None)
+        if quantity < 1 or quantity > 2**63 - 1:
+            raise ValueError
+    except (ValueError, IndexError):
+        return bot.answer_callback_query(call.id, t(chat_id, "error_invalid"), show_alert=True)
+    with menu_lock:
+        resolved = resolve_product(token)
+        if not resolved:
+            bot.answer_callback_query(call.id, t(chat_id, "error_invalid"), show_alert=True)
+            return recover_catalog_screen(chat_id, call)
+        cat, item = resolved
+        stock = int(item.get("stock", 0))
+        current_qty = cart_quantity(chat_id, cat, item["flavor"])
+        available = max(0, stock - current_qty)
+        if (expected is not None and expected != current_qty) or quantity > available:
+            issue = tr(chat_id, f"Корзина или остаток изменились. Можно добавить: {available} шт.",
+                        f"Your cart or stock changed. You can add {available} pcs.")
+        else:
+            issue = None
+            price = stock_selection_price(chat_id, cat, item["flavor"])
+            added = [{"category": cat, "flavor": item["flavor"], "price": price} for _ in range(quantity)]
+            try:
+                save_stock_cart_change(chat_id, user_data[chat_id]["cart"] + added)
+            except sqlite3.Error:
+                return bot.answer_callback_query(call.id, tr(chat_id, "Не удалось сохранить корзину. Попробуйте ещё раз.",
+                                                              "Couldn't save your cart. Please try again."), show_alert=True)
+    if issue:
+        bot.answer_callback_query(call.id, issue, show_alert=True)
+        if not stock:
+            return recover_catalog_screen(chat_id, call)
+        return render_stock_product(chat_id, token, cat, item, quantity, call)
     bot.answer_callback_query(call.id)
-
-    # добавляем в корзину
-    data = user_data.setdefault(chat_id, {})
-    cart = data.setdefault("cart", [])
-    data.update({
-        "pending_discount": 0,
-        "pending_points_spent": 0,
-        "wait_for_points": False,
-        "wait_for_address": False,
-        "wait_for_contact": False,
-        "wait_for_comment": False,
-    })
-    clear_promo_state(data)
-    existing_item = next(
-        (
-            cart_item for cart_item in cart
-            if cart_item.get("category") == cat
-            and cart_item.get("flavor") == item["flavor"]
-        ),
-        None,
-    )
-    price = existing_item["price"] if existing_item else menu[cat]["price"]
-    cart.append({
-        "category": cat,
-        "flavor": item["flavor"],
-        "price": price
-    })
-    save_user_cart(chat_id)
-
     count, total = cart_totals(chat_id)
     total_all = accepted_price_text(chat_id, total, count)
     text = tr(
@@ -6423,73 +6707,32 @@ def handle_cart_action(call):
     chat_id = call.from_user.id
     init_user(chat_id)
     action, token = call.data.split("|", 1)
-    group = find_cart_group(chat_id, token)
-    if not group:
-        bot.answer_callback_query(
-            call.id,
-            tr(chat_id, "Эта позиция уже изменилась.", "This cart item has changed."),
-            show_alert=True,
-        )
-        send_cart(chat_id, call)
-        return
-
-    category, flavor, price, qty = group
-    data = user_data[chat_id]
-    cart = data["cart"]
-
-    if action == "cart_qty":
-        bot.answer_callback_query(
-            call.id,
-            tr(chat_id, f"В корзине: {qty} шт.", f"In cart: {qty} pcs"),
-        )
-        return
-
-    if action == "cart_inc":
-        resolved = resolve_product(token)
-        stock = int(resolved[1].get("stock", 0)) if resolved else 0
-        if qty >= stock:
-            return bot.answer_callback_query(
-                call.id,
-                tr(
-                    chat_id,
-                    f"Доступно только {stock} шт.",
-                    f"Only {stock} pcs are available.",
-                ),
-                show_alert=True,
-            )
-        cart.append({"category": category, "flavor": flavor, "price": price})
-        bot.answer_callback_query(call.id, tr(chat_id, "Добавлено", "Added"))
-
-    elif action == "cart_dec":
-        for index, item in enumerate(cart):
-            if item.get("category") == category and item.get("flavor") == flavor:
-                cart.pop(index)
-                break
-        bot.answer_callback_query(call.id, tr(chat_id, "Количество уменьшено", "Quantity decreased"))
-
-    else:
-        user_data[chat_id]["cart"] = [
-            item for item in cart
-            if not (
-                item.get("category") == category
-                and item.get("flavor") == flavor
-            )
-        ]
-        bot.answer_callback_query(
-            call.id,
-            tr(chat_id, "Позиция удалена", "Item removed"),
-        )
-
-    data.update({
-        "pending_discount": 0,
-        "pending_points_spent": 0,
-        "wait_for_points": False,
-        "wait_for_address": False,
-        "wait_for_contact": False,
-        "wait_for_comment": False,
-    })
-    clear_promo_state(data)
-    save_user_cart(chat_id)
+    with menu_lock:
+        group = find_cart_group(chat_id, token)
+        if group is None:
+            feedback = tr(chat_id, "Эта позиция уже изменилась.", "This cart item has changed.")
+        else:
+            category, flavor, price, qty = group
+            cart = user_data[chat_id]["cart"]
+            if action == "cart_qty":
+                return bot.answer_callback_query(call.id, tr(chat_id, f"В корзине: {qty} шт.", f"In cart: {qty} pcs"))
+            if action == "cart_inc":
+                resolved = resolve_product(token)
+                stock = int(resolved[1].get("stock", 0)) if resolved else 0
+                if cart_quantity(chat_id, category, flavor) >= stock:
+                    return bot.answer_callback_query(call.id, tr(chat_id, f"Доступно только {stock} шт.",
+                                                                   f"Only {stock} pcs are available."), show_alert=True)
+                new_cart = cart + [dict(category=category, flavor=flavor, price=price)]
+                feedback = tr(chat_id, "Добавлено", "Added")
+            elif action == "cart_dec":
+                index = next(i for i, item in enumerate(cart) if item["category"] == category and item["flavor"] == flavor)
+                new_cart = cart[:index] + cart[index + 1:]
+                feedback = tr(chat_id, "Количество уменьшено", "Quantity decreased")
+            else:
+                new_cart = [item for item in cart if (item["category"], item["flavor"]) != (category, flavor)]
+                feedback = tr(chat_id, "Позиция удалена", "Item removed")
+            save_stock_cart_change(chat_id, new_cart)
+    bot.answer_callback_query(call.id, feedback, show_alert=group is None)
     send_cart(chat_id, call)
 
 
@@ -6533,17 +6776,8 @@ def handle_clear_cart(call):
 def handle_clear_cart_confirm(call):
     chat_id = call.from_user.id
     init_user(chat_id)
-    user_data[chat_id].update({
-        "cart": [],
-        "pending_discount": 0,
-        "pending_points_spent": 0,
-        "wait_for_points": False,
-        "wait_for_address": False,
-        "wait_for_contact": False,
-        "wait_for_comment": False,
-    })
-    clear_promo_state(user_data[chat_id])
-    save_user_cart(chat_id)
+    with menu_lock:
+        save_stock_cart_change(chat_id, [])
     bot.answer_callback_query(call.id, tr(chat_id, "Корзина очищена", "Cart cleared"))
     send_cart(chat_id, call)
 
@@ -7985,7 +8219,7 @@ def finalize_order(call):
                 (chat_id,),
             )
             user_row = cursor_local.fetchone()
-            current_points = int(user_row[0]) if user_row else 0
+            current_points = int(user_row[0] or 0) if user_row else 0
             inviter = user_row[1] if user_row else None
 
             promo_id = None
@@ -8033,7 +8267,7 @@ def finalize_order(call):
             cursor_local.execute(
                 "INSERT INTO orders "
                 "(chat_id, items_json, total, timestamp, points_spent, points_earned, "
-                "promo_code, promo_discount, delivery_address) VALUES (?,?,?,?,?,?,?,?,?)",
+                "promo_code, promo_discount, delivery_address, points_balance_before) VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (
                     chat_id,
                     items_json,
@@ -8044,6 +8278,7 @@ def finalize_order(call):
                     promo_code or None,
                     promo_discount,
                     address,
+                    current_points if user_row else None,
                 ),
             )
             order_id = cursor_local.lastrowid
@@ -8072,7 +8307,7 @@ def finalize_order(call):
                     (promo_id, chat_id, order_id, promo_discount, now),
                 )
             cursor_local.execute(
-                "UPDATE users SET points = points - ? + ?, last_address = ?, last_contact = ? "
+                "UPDATE users SET points = COALESCE(points,0) - ? + ?, last_address = ?, last_contact = ? "
                 "WHERE chat_id = ?",
                 (pending_points, pts_earned, address, contact, chat_id),
             )
@@ -8098,6 +8333,9 @@ def finalize_order(call):
                     "UPDATE users SET referred_by = NULL WHERE chat_id = ?",
                     (chat_id,),
                 )
+            balance_row = cursor_local.execute("SELECT points FROM users WHERE chat_id=?", (chat_id,)).fetchone()
+            balance_after = int(balance_row[0]) if balance_row else None
+            cursor_local.execute("UPDATE orders SET points_balance_after=? WHERE order_id=?", (balance_after, order_id))
             conn_local.commit()
             cursor_local.close()
             conn_local.close()
@@ -8261,6 +8499,9 @@ def finalize_order(call):
         f"📱 Contact: {safe_contact}\n"
         f"💬 Comment: {translated_comment}"
     )
+    full_en = order_card_points_text(full_en, dict(points_balance_before=current_points if user_row else None,
+                                                   points_balance_after=balance_after, points_spent=pending_points,
+                                                   points_earned=pts_earned, customer_points=balance_after))
     kb_admin = admin_order_keyboard(order_id, chat_id)
 
     group_order_message = None
@@ -8425,6 +8666,7 @@ def cmd_change(message):
         }
 
     # Переходим в режим редактирования меню
+    dismiss_private_point_prompt(chat_id)
     data = user_data[chat_id]
     data.update({
         "current_category": None,
@@ -9011,6 +9253,8 @@ def handle_profile_language(call):
 @bot.message_handler(commands=['points'])
 def cmd_points(message):
     chat_id = message.chat.id
+    if message.chat.type == "private" and is_owner(message.from_user.id) and len(message.text.split(maxsplit=1)) == 2:
+        return cmd_customer_balance(message)
     init_user(chat_id)
     show_points_info(chat_id)
 
@@ -11067,222 +11311,6 @@ def cancel_group_post_callback(call):
         pass
 
 
-@bot.callback_query_handler(
-    func=lambda call: call.data and call.data.startswith("credit_points|")
-)
-@delivery_lifecycle_guard
-def handle_manual_point_credit_prompt(call):
-    """Запрашивает у владельца количество баллов для выбранного заказа."""
-    if not is_owner(call.from_user.id):
-        return bot.answer_callback_query(call.id, "Нет доступа", show_alert=True)
-    if call.message.chat.id != GROUP_CHAT_ID:
-        return bot.answer_callback_query(
-            call.id,
-            "Начисление баллов доступно в админ-группе",
-            show_alert=True,
-        )
-
-    try:
-        order_id = int(call.data.split("|", 1)[1])
-    except (ValueError, IndexError):
-        return bot.answer_callback_query(call.id, "Data error", show_alert=True)
-
-    order_row = payment_order_target(order_id)
-    if not order_row:
-        return bot.answer_callback_query(
-            call.id,
-            "Заказ отменён или не найден",
-            show_alert=True,
-        )
-    customer_chat_id = int(order_row[0])
-    # Capture the actual order before accepting an amount, so the result can
-    # be shown on this card and retried after a Telegram failure or restart.
-    if not delivery_remember_admin_card(order_id, call.message):
-        return bot.answer_callback_query(
-            call.id, "Не удалось сохранить карточку заказа. Попробуйте ещё раз.", show_alert=True,
-        )
-
-    try:
-        prompt = bot.send_message(
-            call.message.chat.id,
-            f"<b>🎁 Баллы · заказ №{order_id}</b>\n\n"
-            f'<a href="tg://user?id={call.from_user.id}">Администратор</a>, сколько начислить?\n'
-            "Ответьте целым числом. <code>0</code> — отмена.",
-            reply_to_message_id=call.message.message_id,
-            reply_markup=types.ForceReply(
-                selective=True,
-                input_field_placeholder="Например: 200",
-            ),
-        )
-    except Exception as exc:
-        print(
-            f"Manual points prompt failed for order {order_id}: {exc}",
-            flush=True,
-        )
-        return bot.answer_callback_query(
-            call.id,
-            "Не удалось открыть ввод баллов",
-            show_alert=True,
-        )
-
-    delivery_remember_group_message(
-        order_id, prompt.message_id, 'points_prompt', getattr(prompt, 'date', None),
-    )
-    with pending_manual_point_credits_lock:
-        pending_manual_point_credits[call.from_user.id] = {
-            "order_id": order_id,
-            "customer_chat_id": customer_chat_id,
-            "order_message_id": call.message.message_id,
-            "prompt_chat_id": call.message.chat.id,
-            "prompt_message_id": prompt.message_id,
-        }
-    bot.answer_callback_query(call.id, "Введите количество баллов")
-
-
-def is_manual_point_credit_reply(message) -> bool:
-    """Принимает только ответ владельца на последний запрос начисления."""
-    if (
-        not is_owner(message.from_user.id)
-        or message.chat.id != GROUP_CHAT_ID
-    ):
-        return False
-    replied_message = getattr(message, "reply_to_message", None)
-    if replied_message is None:
-        return False
-    with pending_manual_point_credits_lock:
-        pending = pending_manual_point_credits.get(message.from_user.id)
-        return bool(
-            pending
-            and pending.get("prompt_chat_id") == message.chat.id
-            and pending.get("prompt_message_id") == replied_message.message_id
-        )
-
-
-@bot.message_handler(func=is_manual_point_credit_reply, content_types=["text"])
-@delivery_lifecycle_guard
-def handle_manual_point_credit_input(message):
-    """Начисляет введённые баллы сразу после валидного ответа владельца."""
-    if not is_manual_point_credit_reply(message):
-        return
-    admin_id = message.from_user.id
-    raw_value = (message.text or "").strip()
-
-    with pending_manual_point_credits_lock:
-        pending = pending_manual_point_credits.get(admin_id)
-        if not pending:
-            return
-        replied_message = getattr(message, "reply_to_message", None)
-        if (
-            replied_message is None
-            or pending.get("prompt_chat_id") != message.chat.id
-            or pending.get("prompt_message_id") != replied_message.message_id
-        ):
-            return
-
-    delivery_remember_group_message(
-        int(pending["order_id"]), message.message_id, 'points_reply', getattr(message, 'date', None),
-    )
-    if raw_value.casefold() in {"0", "отмена", "cancel"}:
-        with pending_manual_point_credits_lock:
-            if pending_manual_point_credits.get(admin_id) is not pending:
-                return
-            pending_manual_point_credits.pop(admin_id, None)
-        return
-
-    if not re.fullmatch(r"\+?\d+", raw_value) or int(raw_value) <= 0:
-        retry_prompt = bot.send_message(
-            GROUP_CHAT_ID,
-            "Введите целое число больше 0. Для отмены отправьте <code>0</code>.",
-            reply_to_message_id=pending["order_message_id"],
-            reply_markup=types.ForceReply(
-                selective=True,
-                input_field_placeholder="Например: 200",
-            ),
-        )
-        delivery_remember_group_message(
-            int(pending["order_id"]), retry_prompt.message_id, 'points_prompt', getattr(retry_prompt, 'date', None),
-        )
-        with pending_manual_point_credits_lock:
-            current = pending_manual_point_credits.get(admin_id)
-            if (
-                current
-                and current.get("prompt_message_id") == pending.get("prompt_message_id")
-            ):
-                current["prompt_message_id"] = retry_prompt.message_id
-        return
-
-    amount = int(raw_value)
-    with pending_manual_point_credits_lock:
-        if pending_manual_point_credits.get(admin_id) is not pending:
-            return
-        pending = pending_manual_point_credits.pop(admin_id, None)
-    if not pending:
-        return
-
-    order_id = int(pending["order_id"])
-    customer_chat_id = int(pending["customer_chat_id"])
-    try:
-        customer_chat_id, new_balance = apply_manual_point_credit(
-            order_id=order_id,
-            expected_chat_id=customer_chat_id,
-            amount=amount,
-            admin_id=admin_id,
-            source_chat_id=message.chat.id,
-            source_message_id=message.message_id,
-        )
-    except ManualPointCreditError as exc:
-        error_text = {
-            "order_not_found": "Заказ уже отменён или не найден. Баллы не начислены.",
-            "order_changed": "Данные заказа изменились. Баллы не начислены.",
-            "user_not_found": "Пользователь не найден. Баллы не начислены.",
-            "already_processed": "Этот ответ уже обработан. Повторного начисления не было.",
-        }.get(str(exc), "Баллы не начислены.")
-        delivery_group_send(order_id, f"Заказ №{order_id}: {error_text}", 'points_notice')
-        return
-    except Exception as exc:
-        print(
-            f"Manual points credit failed for order {order_id}: "
-            f"{type(exc).__name__}: {exc}",
-            flush=True,
-        )
-        delivery_group_send(
-            order_id,
-            f"Заказ №{order_id}: не удалось начислить баллы. Ошибка записана в Railway Logs; "
-            "нажмите кнопку заказа и попробуйте ещё раз.",
-            'points_notice',
-        )
-        return
-
-    # The ledger drives the card total. Never send a second admin confirmation
-    # or retry the credit just because a Telegram edit could not be delivered.
-    delivery_admin_cards_tick(order_id=order_id)
-    try:
-        init_user(customer_chat_id)
-        bot.send_message(
-            customer_chat_id,
-            tr(
-                customer_chat_id,
-                f"🎁 Вам начислено <b>{amount}</b> баллов по заказу №{order_id}.\n"
-                f"Новый баланс: <b>{new_balance}</b> баллов.\n"
-                "1 балл = 1₺ скидки на следующий заказ.",
-                f"🎁 You received <b>{amount}</b> points for order #{order_id}.\n"
-                f"New balance: <b>{new_balance}</b> points.\n"
-                "1 point = 1₺ off your next order.",
-            ),
-        )
-    except Exception as exc:
-        print(
-            f"Manual points notification failed for order {order_id}: {exc}",
-            flush=True,
-        )
-
-        delivery_group_send(
-            order_id,
-            f"⚠️ Заказ №{order_id}: баланс обновлён, но сообщение клиенту доставить не удалось.",
-            'points_notice',
-        )
-
-
 # ------------------------------------------------------------------------
 #   35. Универсальный хендлер (всё остальное, включая /change логику)
 # ------------------------------------------------------------------------
@@ -11294,6 +11322,18 @@ def universal_handler(message):
     if chat_id not in user_data:
         init_user(chat_id)
     data = user_data[chat_id]
+
+    if message.chat.type == "private" and is_owner(message.from_user.id):
+        phase = data.get("edit_phase")
+        if phase == "points_lookup":
+            if text in ("⬅️ Back", "❌ Cancel"):
+                data["edit_phase"] = "choose_action"
+                return bot.send_message(chat_id, "Меню /change", reply_markup=edit_action_keyboard())
+            return lookup_customer_points(chat_id, text)
+        if phase == "choose_action" and text == "🎁 Баллы покупателя":
+            return lookup_customer_points(chat_id)
+        if phase in (None, "choose_action") and re.fullmatch(r"@[A-Za-z0-9_]{1,32}", text.strip()):
+            return lookup_customer_points(chat_id, text)
 
     # ─── Режим редактирования меню (/change) ────────────────────────────────────────
     if data.get('edit_phase'):
@@ -12860,7 +12900,7 @@ def delivery_method_keyboard(
         text="⏪ Back",
         callback_data=f"back_to_group|{order_id}",
     ))
-    kb.add(order_points_button(order_id))
+    kb.row(*point_buttons("order", order_id))
     return kb
 
 
