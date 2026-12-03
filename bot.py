@@ -15,6 +15,7 @@ import uuid
 from functools import wraps
 from contextlib import contextmanager
 from copy import deepcopy
+from decimal import Decimal
 import pytz
 from urllib.parse import urlencode, urlparse, parse_qs
 
@@ -70,7 +71,7 @@ PROOF_REQUIRED_DELIVERY_METHODS = {
     "rub", "dollar", "euro", "uah", "iban", "crypto",
 }
 
-BOT_VERSION = "2026.12.03-preorder-reservations-v52"
+BOT_VERSION = "2026.12.03-neon-ratings-preorder-buttons-v53"
 GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
 # Search context for this Alanya delivery shop; the customer's original text is retained.
 DELIVERY_SEARCH_CONTEXT = os.getenv("DELIVERY_SEARCH_CONTEXT", "Alanya, Antalya, Türkiye").strip()
@@ -507,6 +508,11 @@ cursor_init.executescript("""
     CREATE TABLE IF NOT EXISTS preorder_shipments (
         id INTEGER PRIMARY KEY,
         received_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS preorder_quantity_clicks (
+        shipment_id INTEGER NOT NULL REFERENCES preorder_shipments(id),
+        callback_id TEXT NOT NULL,
+        PRIMARY KEY (shipment_id, callback_id)
     );
     CREATE UNIQUE INDEX IF NOT EXISTS preorder_one_open_shipment
         ON preorder_shipments((1)) WHERE received_at IS NULL;
@@ -3649,6 +3655,7 @@ def back_to_main_keyboard(chat_id: int) -> types.InlineKeyboardMarkup:
 # ------------------------------------------------------------------------
 def get_inline_flavors(chat_id: int, cat: str) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=1)
+    neon = is_neon_60k(cat)
 
     # Сохраняем в user_data текущий список «живых» вкусов
     user_data[chat_id]["current_flavors"] = [
@@ -3664,12 +3671,14 @@ def get_inline_flavors(chat_id: int, cat: str) -> types.InlineKeyboardMarkup:
         rating = item.get("rating")
         rating_str = f" ⭐{rating}" if rating else ""
         stock_unit = tr(chat_id, "шт", "pcs")
-        label = f"{emoji} {flavor}{rating_str} · {stock} {stock_unit}"
+        display_name = neon_flavor_name(item) if neon else f"{emoji} {flavor}"
+        label = f"{display_name}{rating_str} · {stock} {stock_unit}"
         token = product_token(cat, flavor)
-        kb.add(types.InlineKeyboardButton(
-            text=label,
-            callback_data=f"product|{token}",
-        ))
+        product_button = types.InlineKeyboardButton(text=label, callback_data=f"product|{token}")
+        if neon:
+            kb.row(product_button, types.InlineKeyboardButton(text="❓", callback_data=f"flavor_info|{token}"))
+        else:
+            kb.add(product_button)
 
     kb.add(types.InlineKeyboardButton(
         text=nav_text(chat_id, "models"),
@@ -3972,11 +3981,66 @@ def flavor_info_models_screen(chat_id: int, call=None) -> None:
     )
 
 
+NEON_TASTE_SCALES = (
+    ("taste_sweetness", "Сладость", "Sweetness"),
+    ("taste_cooling", "Охлаждение", "Cooling"),
+    ("taste_aroma_intensity", "Интенсивность аромата", "Aroma intensity"),
+)
+NEON_RATING_STEPS = frozenset(Decimal(n) / 2 for n in range(11))
+
+
+def is_neon_60k(category: str) -> bool:
+    return re.fullmatch(r"VOZOL\s+NEON(?:\s*[-‐‑–—]\s*|\s+)60K",
+                        category.strip(), re.IGNORECASE) is not None
+
+
+def neon_flavor_name(item: dict) -> str:
+    """The catalog can store emojis in the name itself or in a separate field."""
+    name = str(item.get("flavor") or "").strip()
+    emoji = str(item.get("emoji") or "").strip()
+    if name and emoji and emoji.replace("\ufe0f", "") not in name.replace("\ufe0f", ""):
+        name = f"{name} {emoji}"
+    return re.sub(r"\s+", " ", name).replace("|", "/")
+
+
+def parse_neon_rating(raw: str | int | float) -> float:
+    text = str(raw).strip().replace(",", ".")
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", text):
+        raise ValueError("Expected a decimal rating")
+    value = Decimal(text)
+    if value not in NEON_RATING_STEPS:
+        raise ValueError("Expected a half-step rating between 0 and 5")
+    return float(value)
+
+
+def neon_rating_text(item: dict, key: str) -> str:
+    raw = item.get(key, None if key == "taste_aroma_intensity" else 0)
+    if raw is None:
+        return ""
+    try:
+        return f"{parse_neon_rating(raw):g}"
+    except ValueError:
+        return ""
+
+
+def neon_rating_lines(item: dict, language: str) -> list[str]:
+    lines = []
+    for key, ru_label, en_label in NEON_TASTE_SCALES:
+        text = neon_rating_text(item, key)
+        if text:
+            label = en_label if language == "en" else ru_label
+            if language != "en":
+                text = text.replace(".", ",")
+            lines.append(f"{label}: {text}/5")
+    return lines
+
+
 def send_flavor_info_prompt(chat_id: int, category: str) -> None:
     """Отправляет редактируемый шаблон описаний всех вкусов модели."""
+    neon = is_neon_60k(category)
     lines = []
     for item in menu.get(category, {}).get("flavors", []):
-        name = str(item.get("flavor", "")).strip().replace("|", "/")
+        name = neon_flavor_name(item) if neon else str(item.get("flavor", "")).strip().replace("|", "/")
         if not name:
             continue
         description_ru = re.sub(
@@ -3985,29 +4049,37 @@ def send_flavor_info_prompt(chat_id: int, category: str) -> None:
         description_en = re.sub(
             r"\s+", " ", str(item.get("description_en", "") or "")
         ).strip().replace("|", "/")
-        lines.append(
-            f"{name} | {description_ru} | {description_en} | "
-            f"{taste_scale_value(item, 'taste_sweetness')} | "
-            f"{taste_scale_value(item, 'taste_cooling')} | "
-            f"{taste_scale_value(item, 'taste_sourness')}"
-        )
+        if neon:
+            scores = [neon_rating_text(item, key) for key, _, _ in NEON_TASTE_SCALES]
+        else:
+            scores = [str(taste_scale_value(item, key))
+                      for key in ("taste_sweetness", "taste_cooling", "taste_sourness")]
+        lines.append(" | ".join([name, description_ru, description_en, *scores]))
 
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
     kb.add("⬅️ Back", "❌ Cancel")
+    if neon:
+        third_field = "aroma_intensity"
+        guidance = ("Ratings range from 0 to 5 in steps of 0.5. Both 3.5 and 3,5 are accepted. "
+                    "Keep the names and emojis as shown. Leave the last field blank to keep the "
+                    "current aroma rating. Enter 0 to give a rating of zero.")
+    else:
+        third_field = "sourness"
+        guidance = ("All three scales must be numbers from 0 to 5. Do not change flavor names "
+                    "and do not use | inside descriptions.")
     bot.send_message(
         chat_id,
         f"<b>❓ Flavor Information · {html.escape(category)}</b>\n\n"
         "Format for every line:\n"
-        "<code>NAME | RU description | EN description | sweetness | cooling | sourness</code>\n\n"
-        "All three scales must be numbers from 0 to 5. Do not change flavor names "
-        "and do not use | inside descriptions.",
+        f"<code>NAME | RU description | EN description | sweetness | cooling | {third_field}</code>\n\n"
+        f"{guidance}",
     )
     if lines:
         chunks = []
         current = []
         current_length = 0
         for line in lines:
-            line_length = len(line) + 1
+            line_length = (len(line.encode("utf-16-le")) // 2 if neon else len(line)) + 1
             if current and current_length + line_length > 3200:
                 chunks.append("\n".join(current))
                 current = []
@@ -4020,21 +4092,22 @@ def send_flavor_info_prompt(chat_id: int, category: str) -> None:
             bot.send_message(chat_id, f"<pre>{html.escape(chunk)}</pre>")
     else:
         bot.send_message(chat_id, "(empty)")
-    bot.send_message(
-        chat_id,
-        "Send the complete edited template back. This changes descriptions only; "
-        "stock and flavor names stay unchanged.",
-        reply_markup=kb,
-    )
+    footer = ("Send the edited rows to save their descriptions and ratings. Use the vertical bar "
+              "only between fields." if neon else
+              "Send the complete edited template back. This changes descriptions only; "
+              "stock and flavor names stay unchanged.")
+    bot.send_message(chat_id, footer, reply_markup=kb)
 
 
-def parse_flavor_info_payload(category: str, payload: str) -> tuple[list[tuple[dict, str, str, int, int, int]], list[str]]:
+def parse_flavor_info_payload(category: str, payload: str) -> tuple[list[tuple[dict, str, str, float, float, float | None]], list[str]]:
     """Проверяет массовый шаблон; при любой ошибке каталог не изменяется."""
-    existing = {
-        str(item.get("flavor", "")).strip().casefold(): item
-        for item in menu.get(category, {}).get("flavors", [])
-        if str(item.get("flavor", "")).strip()
-    }
+    neon = is_neon_60k(category)
+    existing = {}
+    for item in menu.get(category, {}).get("flavors", []):
+        name = neon_flavor_name(item) if neon else str(item.get("flavor", "")).strip()
+        if name:
+            key = name.casefold()
+            existing[key] = None if neon and key in existing else item
     updates = []
     errors = []
     seen = set()
@@ -4045,32 +4118,66 @@ def parse_flavor_info_payload(category: str, payload: str) -> tuple[list[tuple[d
         if len(parts) != 6:
             errors.append(f"Line {line_number}: expected 6 fields separated by |")
             continue
-        name, description_ru, description_en, sweet_raw, cooling_raw, sour_raw = parts
-        item = existing.get(name.casefold())
-        if item is None:
+        name, description_ru, description_en, sweet_raw, cooling_raw, third_raw = parts
+        key = name.casefold()
+        if key not in existing:
             errors.append(f"Line {line_number}: flavor not found: {name or '(empty)'}")
             continue
-        if name.casefold() in seen:
+        item = existing[key]
+        if item is None:
+            errors.append(f"Line {line_number}: multiple catalog flavors share the displayed name: {name}")
+            continue
+        if key in seen:
             errors.append(f"Line {line_number}: duplicate flavor: {name}")
             continue
-        seen.add(name.casefold())
+        seen.add(key)
         if len(description_ru) > 160 or len(description_en) > 160:
             errors.append(f"Line {line_number}: description is longer than 160 characters")
             continue
-        try:
-            sweet = int(sweet_raw)
-            cooling = int(cooling_raw)
-            sour = int(sour_raw)
-        except ValueError:
-            errors.append(f"Line {line_number}: scales must be whole numbers from 0 to 5")
-            continue
-        if any(value < 0 or value > 5 for value in (sweet, cooling, sour)):
-            errors.append(f"Line {line_number}: scales must be from 0 to 5")
-            continue
-        updates.append((item, description_ru, description_en, sweet, cooling, sour))
+        if neon:
+            try:
+                sweet = parse_neon_rating(sweet_raw)
+                cooling = parse_neon_rating(cooling_raw)
+                third = parse_neon_rating(third_raw) if third_raw else None
+            except ValueError:
+                errors.append(f"Line {line_number}: use 0 to 5 in steps of 0.5 (e.g. 3.5 or 3,5)")
+                continue
+        else:
+            try:
+                sweet, cooling, third = int(sweet_raw), int(cooling_raw), int(third_raw)
+            except ValueError:
+                errors.append(f"Line {line_number}: scales must be whole numbers from 0 to 5")
+                continue
+            if any(value < 0 or value > 5 for value in (sweet, cooling, third)):
+                errors.append(f"Line {line_number}: scales must be from 0 to 5")
+                continue
+        updates.append((item, description_ru, description_en, sweet, cooling, third))
     if not updates and not errors:
         errors.append("The template is empty.")
     return updates, errors
+
+
+def save_flavor_info_payload(category: str, payload: str) -> tuple[int, list[str]]:
+    with menu_lock:
+        if category not in menu:
+            return 0, ["The selected model no longer exists."]
+        updates, errors = parse_flavor_info_payload(category, payload)
+        if errors:
+            return 0, errors
+        third_key = "taste_aroma_intensity" if is_neon_60k(category) else "taste_sourness"
+        snapshot = deepcopy(menu[category])
+        try:
+            for item, description_ru, description_en, sweet, cooling, third in updates:
+                item.update(description_ru=description_ru, description_en=description_en,
+                            taste_sweetness=sweet, taste_cooling=cooling, taste_info_ready=True)
+                if third is not None:
+                    item[third_key] = third
+            save_menu_safely()
+        except Exception:
+            # save_menu_safely replaces the file only once the complete JSON is ready.
+            menu[category] = snapshot
+            raise
+        return len(updates), []
 
 
 def actual_tastes_models_screen(chat_id: int, call=None) -> None:
@@ -4394,9 +4501,13 @@ def preorder_model_key(db, shipment_id, category):
     return None
 
 
-def set_preorder_quantity(shipment_id, product_id, quantity):
-    if quantity < 0:
-        raise PreorderError("Введите целое число от нуля.", "Enter a non-negative whole number.")
+def set_preorder_quantity(shipment_id, product_id, quantity=None, *, step=None, callback_id=None):
+    """Read or adjust the incoming quantity under the same transaction as reservations."""
+    if step is None:
+        if quantity is None or quantity < 0:
+            raise PreorderError("Введите целое число от нуля.", "Enter a non-negative whole number.")
+    elif quantity is not None or step not in (-1, 0, 1):
+        raise ValueError("Specify an absolute quantity or a single step")
     with menu_lock, preorder_db(write=True) as db:
         require_open_shipment(db, shipment_id)
         product = resolve_product(product_id)
@@ -4407,15 +4518,27 @@ def set_preorder_quantity(shipment_id, product_id, quantity):
         flavor_key = flavor.strip().casefold()
         model = menu[category]
         model_key = preorder_model_key(db, shipment_id, category) or uuid.uuid4().hex[:16]
-        lot = db.execute("SELECT id, held FROM preorder_inventory "
+        lot = db.execute("SELECT incoming, held FROM preorder_inventory "
                          "WHERE shipment_id=? AND model_key=? AND flavor_key=?",
                          (shipment_id, model_key, flavor_key)).fetchone()
+        current = lot["incoming"] if lot else 0
         held = lot["held"] if lot else 0
+        if step == 0:
+            return category, current, held
+        if step is not None:
+            if callback_id is not None:
+                inserted = db.execute("INSERT OR IGNORE INTO preorder_quantity_clicks VALUES (?,?)",
+                                      (shipment_id, callback_id)).rowcount
+                if not inserted:
+                    return category, current, held
+            quantity = max(0, current + step)
+        if quantity > 2**63 - 1:
+            raise PreorderError("Достигнут предел количества.", "Quantity limit reached.")
         if quantity < held:
-            raise PreorderError(f"Уже забронировано {held} шт. Введите не меньше {held}.",
-                                f"{held} units are already reserved. Enter at least {held}.")
+            raise PreorderError(f"Уже забронировано {held} шт. Это минимальное количество в поставке.",
+                                f"{held} units are reserved. This is the minimum shipment quantity.")
         if not lot and not quantity:
-            return
+            return category, 0, held
         if model.get("preorder_model_id") != model_key:
             # The ID stays on the model when /change renames it.
             model["preorder_model_id"] = model_key
@@ -4433,6 +4556,7 @@ def set_preorder_quantity(shipment_id, product_id, quantity):
                 flavor_json=excluded.flavor_json, incoming=excluded.incoming
         """, (shipment_id, model_key, category, flavor, flavor_key, json.dumps(model_info, ensure_ascii=False),
               json.dumps(item, ensure_ascii=False), quantity))
+        return category, quantity, held
 
 
 def available_preorder_lot(db, lot_id):
@@ -4487,6 +4611,7 @@ def receive_preorder_shipment(shipment_id):
         db.execute("""UPDATE preorder_reservations SET status='ready' WHERE status='reserved'
                       AND lot_id IN (SELECT id FROM preorder_lots WHERE shipment_id=?)""", (shipment_id,))
         db.execute("UPDATE preorder_shipments SET received_at=? WHERE id=?", (utc_now_iso(), shipment_id))
+        db.execute("DELETE FROM preorder_quantity_clicks WHERE shipment_id=?", (shipment_id,))
         db.execute("INSERT INTO preorder_shipments(received_at) VALUES (NULL)")
         return total, held, customers
 
@@ -4563,12 +4688,15 @@ def preorder_button(text, data):
     return types.InlineKeyboardButton(text=text, callback_data=data)
 
 
-def preorder_page(kb, buttons, page, route):
+def preorder_page(kb, buttons, page, route, controls=None):
     size = ACTUAL_TASTES_PAGE_SIZE
     last = max(0, (len(buttons) - 1) // size)
     page = max(0, min(page, last))
-    for button in buttons[page * size:(page + 1) * size]:
-        kb.row(button)
+    start = page * size
+    for index in range(start, min(start + size, len(buttons))):
+        kb.row(buttons[index])
+        if controls is not None:
+            kb.row(*controls[index])
     arrows = []
     if page:
         arrows.append(preorder_button("◀", f"{route}:{page - 1}"))
@@ -4599,7 +4727,7 @@ def preorder_models_screen(chat_id, admin=False, page=0, call=None, expected=Non
         if admin:
             buttons = [preorder_button(f"{name[:48]} · {counts.get(name, 0)} шт.",
                                        f"pa:f:{shipment}:{category_token(name)}:0") for name in menu]
-            text = "<b>📝 Какие модели в пути?</b>\n\nВыберите модель, затем вкус и количество в поставке."
+            text = "<b>📝 Какие модели в пути?</b>\n\nВыберите модель. Кнопками ➖ и ➕ укажите количество каждого вкуса."
             if not buttons:
                 text += "\n\nСначала добавьте модель через /change."
             route = f"pa:models:{shipment}"
@@ -4623,6 +4751,7 @@ def preorder_models_screen(chat_id, admin=False, page=0, call=None, expected=Non
 
 def preorder_flavors_screen(chat_id, admin, shipment, token, page=0, call=None):
     kb = types.InlineKeyboardMarkup()
+    controls = None
     with menu_lock, preorder_db() as db:
         require_open_shipment(db, shipment)
         if admin:
@@ -4633,14 +4762,21 @@ def preorder_flavors_screen(chat_id, admin, shipment, token, page=0, call=None):
             lots = {row["flavor_key"]: row for row in db.execute(
                 "SELECT * FROM preorder_inventory WHERE shipment_id=? AND model_key=?", (shipment, model_key))}
             buttons = []
-            for item in menu[category].get("flavors", []):
+            controls = []
+            for index, item in enumerate(menu[category].get("flavors", [])):
                 name = item["flavor"]
                 row = lots.get(name.strip().casefold())
                 count = row["incoming"] if row else 0
-                buttons.append(preorder_button(f"{name[:43]} · {count} шт.",
-                               f"pa:edit:{shipment}:{product_token(category, name)}:{page}"))
-            text = (f"<b>{html.escape(category)}</b>\n\nВыберите вкус и укажите, сколько штук в пути. "
-                    "Ноль убирает вкус из предзаказа.")
+                held = row["held"] if row else 0
+                target = f"{shipment}:{product_token(category, name)}:{index // ACTUAL_TASTES_PAGE_SIZE}"
+                info = f"pa:edit:{target}"
+                suffix = f" · бронь {held}" if held else ""
+                buttons.append(preorder_button(f"{index + 1}. {name[:48]}{suffix}", info))
+                controls.append((preorder_button("➖", f"pa:dec:{target}"),
+                                 preorder_button(f"{count} шт.", info),
+                                 preorder_button("➕", f"pa:inc:{target}")))
+            text = (f"<b>{html.escape(category)}</b>\n\n➖ и ➕ меняют количество в пути на одну штуку. "
+                    "Каждое нажатие сохраняется сразу. При нуле вкус скрыт из предзаказа.")
             if not buttons:
                 text += "\n\nДобавьте вкусы через 📋 Full Flavor List."
             prefix = "pa"
@@ -4659,63 +4795,37 @@ def preorder_flavors_screen(chat_id, admin, shipment, token, page=0, call=None):
             text = tr(chat_id, f"<b>{html.escape(category)}</b>\n\nВыберите вкус. Рядом указано, сколько штук свободно.",
                       f"<b>{html.escape(category)}</b>\n\nChoose a flavor. Each button shows the available quantity.")
             prefix = "po"
-    preorder_page(kb, buttons, page, f"{prefix}:f:{shipment}:{token}")
+    preorder_page(kb, buttons, page, f"{prefix}:f:{shipment}:{token}", controls)
     kb.row(preorder_button(tr(chat_id, "⬅️ К моделям", "⬅️ Models"), f"{prefix}:home"))
     render_inline_screen(chat_id, text, kb, call, allow_media_edit=False)
 
 
-def preorder_edit_prompt(chat_id, shipment, token, page, call):
-    with menu_lock, preorder_db() as db:
-        require_open_shipment(db, shipment)
-        product = resolve_product(token)
-        if not product:
-            raise PreorderError("Вкус удалён из каталога.", "Flavor was removed.")
-        category, item = product
-        name = item["flavor"]
-        lot = db.execute("SELECT incoming, held FROM preorder_inventory "
-                         "WHERE shipment_id=? AND model_key=? AND flavor_key=?",
-                         (shipment, preorder_model_key(db, shipment, category), name.strip().casefold())).fetchone()
-    incoming, held = (lot["incoming"], lot["held"]) if lot else (0, 0)
-    user_data[chat_id].update(edit_phase="preorder_quantity",
-                              preorder_edit=(shipment, token, category_token(category), page))
-    kb = types.InlineKeyboardMarkup()
-    kb.row(preorder_button("⬅️ К вкусам", f"pa:f:{shipment}:{category_token(category)}:{page}"))
-    render_inline_screen(chat_id, f"<b>{html.escape(category)} · {html.escape(name)}</b>\n\n"
-                         f"В пути: {incoming} шт.\nЗабронировано: {held} шт.\n\n"
-                         "Отправьте общее количество этого вкуса в поставке.", kb, call, allow_media_edit=False)
+preorder_editor_refresh_lock = threading.Lock()
 
 
-def preorder_quantity_input(message, data):
-    chat_id = message.chat.id
-    if not is_owner(message.from_user.id) or message.chat.type != "private":
-        return
-    target = data.get("preorder_edit")
-    if not target:
-        return
+def preorder_quantity_button(call, parts):
+    chat_id = call.from_user.id
     try:
-        quantity = int((message.text or "").strip())
-        if not 0 <= quantity <= 2**63 - 1:
-            raise ValueError
-    except ValueError:
-        bot.send_message(chat_id, "Введите целое количество от нуля.")
-        return
-    shipment, token, category_id, page = target
-    try:
-        set_preorder_quantity(shipment, token, quantity)
+        shipment, token, page = int(parts[2]), parts[3], int(parts[4])
+        # Old pa:edit buttons reopen this flavor's page with the new controls.
+        step = {"inc": 1, "dec": -1, "edit": 0}[parts[1]]
+        category, incoming, held = set_preorder_quantity(
+            shipment, token, step=step, callback_id=call.id,
+        )
     except PreorderError as exc:
-        bot.send_message(chat_id, exc.ru)
-        return
-    except (OSError, sqlite3.Error):
-        bot.send_message(chat_id, "Не удалось записать количество. Отправьте его ещё раз.")
-        return
-    bot.send_message(chat_id, f"✅ Сохранено в поставке: {quantity} шт.")
-    if data.get("preorder_edit") == target:
-        data.pop("preorder_edit", None)
-        data["edit_phase"] = "choose_action"
+        return bot.answer_callback_query(call.id, exc.ru, show_alert=True)
+    except (IndexError, ValueError, OverflowError):
+        return bot.answer_callback_query(call.id, "Кнопка устарела. Откройте предзаказ заново.", show_alert=True)
+    except (OSError, sqlite3.Error) as exc:
+        print(f"Preorder quantity update failed: {exc}", flush=True)
+        return bot.answer_callback_query(call.id, "Не удалось сохранить количество. Попробуйте ещё раз.", show_alert=True)
+    bot.answer_callback_query(call.id, f"В пути: {incoming} шт. · Бронь: {held} шт.")
+    # Re-read stock inside the render lock so a slower click cannot redraw an earlier count.
+    with preorder_editor_refresh_lock:
         try:
-            preorder_flavors_screen(chat_id, True, shipment, category_id, page)
+            preorder_flavors_screen(chat_id, True, shipment, category_token(category), page, call)
         except PreorderError:
-            preorder_models_screen(chat_id, True)
+            preorder_models_screen(chat_id, True, call=call)
 
 
 def preorder_quantity_screen(chat_id, lot_id, quantity, request_key, call):
@@ -4917,20 +5027,19 @@ def handle_preorder_callback(call):
     if call.message.chat.type != "private" or call.message.chat.id != chat_id:
         return bot.answer_callback_query(call.id, "Open the bot in private chat.", show_alert=True)
     init_user(chat_id)
-    bot.answer_callback_query(call.id)
     action = parts[1]
+    if admin:
+        user_data[chat_id]["edit_phase"] = "choose_action"
+        if action in ("inc", "dec", "edit"):
+            return preorder_quantity_button(call, parts)
+    bot.answer_callback_query(call.id)
     try:
-        if admin:
-            user_data[chat_id].pop("preorder_edit", None)
-            user_data[chat_id]["edit_phase"] = "choose_action"
         if action == "home":
             preorder_models_screen(chat_id, admin, call=call)
         elif action == "models":
             preorder_models_screen(chat_id, admin, int(parts[3]), call, expected=int(parts[2]))
         elif action == "f":
             preorder_flavors_screen(chat_id, admin, int(parts[2]), parts[3], int(parts[4]), call)
-        elif admin and action == "edit":
-            preorder_edit_prompt(chat_id, int(parts[2]), parts[3], int(parts[4]), call)
         elif admin and action == "exit":
             disable_inline_keyboard(call)
             bot.send_message(chat_id, "Меню /change", reply_markup=edit_action_keyboard())
@@ -5255,16 +5364,26 @@ def taste_scale_dots(item: dict, key: str) -> str:
     return "●" * value + "○" * (5 - value)
 
 
-def flavor_info_alert(chat_id: int, item: dict) -> str:
+def flavor_info_alert(chat_id: int, item: dict, category: str = "") -> str:
     """Короткая карточка вкуса для Telegram alert (не более 200 символов)."""
     language = user_data.get(chat_id, {}).get("lang") or "ru"
-    flavor = re.sub(r"\s+", " ", str(item.get("flavor", ""))).strip()
+    neon = is_neon_60k(category)
+    flavor = neon_flavor_name(item) if neon else re.sub(r"\s+", " ", str(item.get("flavor", ""))).strip()
     description = str(item.get(f"description_{language}", "") or "").strip()
     if not description:
         fallback_key = "description_en" if language == "ru" else "description_ru"
         description = str(item.get(fallback_key, "") or "").strip()
     description = re.sub(r"\s+", " ", description)
     ready = bool(item.get("taste_info_ready")) or bool(description)
+    if neon:
+        if ready or neon_rating_text(item, "taste_aroma_intensity"):
+            content = [flavor[:55], *neon_rating_lines(item, language), description]
+        else:
+            content = [flavor[:55], tr(chat_id, "Описание вкуса пока не добавлено.",
+                                       "Flavor description has not been added yet.")]
+        # Fit even emoji-heavy alerts. Put every rating ahead of the optional description.
+        message = "\n".join(line for line in content if line)
+        return message.encode("utf-16-le")[:200 * 2].decode("utf-16-le", errors="ignore")
 
     if not ready:
         message = tr(
@@ -5303,10 +5422,10 @@ def handle_flavor_info(call):
             t(chat_id, "error_invalid"),
             show_alert=True,
         )
-    _category, item = resolved
+    category, item = resolved
     bot.answer_callback_query(
         call.id,
-        flavor_info_alert(chat_id, item),
+        flavor_info_alert(chat_id, item, category),
         show_alert=True,
     )
 
@@ -5328,12 +5447,15 @@ def handle_flavor(call):
         return bot.answer_callback_query(call.id, t(chat_id, "error_out_of_stock"), show_alert=True)
 
     flavor = item["flavor"]
+    neon = is_neon_60k(cat)
     price = menu[cat]["price"]
     stock = int(item.get("stock", 0))
     in_cart = cart_quantity(chat_id, cat, flavor)
     bot.answer_callback_query(call.id)
 
     language = user_data[chat_id]["lang"]
+    if neon and not language:
+        language = "ru"
     desc = str(item.get(f"description_{language}", "") or "").strip()
     if not desc:
         fallback_key = "description_en" if language == "ru" else "description_ru"
@@ -5341,13 +5463,16 @@ def handle_flavor(call):
     info_ready = bool(item.get("taste_info_ready")) or bool(desc)
     price_all = accepted_price_text(chat_id, price, 1)
     lines = [
-        f"<b>{html.escape(str(flavor))}</b>",
+        f"<b>{html.escape(neon_flavor_name(item) if neon else str(flavor))}</b>",
         html.escape(str(cat)),
         "",
     ]
     if desc:
         lines.extend([html.escape(desc), ""])
-    if info_ready:
+    if neon and (info_ready or neon_rating_text(item, "taste_aroma_intensity")):
+        lines.extend(neon_rating_lines(item, language))
+        lines.append("")
+    elif not neon and info_ready:
         sweet = taste_scale_dots(item, "taste_sweetness")
         cooling = taste_scale_dots(item, "taste_cooling")
         sour = taste_scale_dots(item, "taste_sourness")
@@ -10547,9 +10672,6 @@ def universal_handler(message):
 
         phase = data['edit_phase']
 
-        if phase == 'preorder_quantity':
-            return preorder_quantity_input(message, data)
-
         # 1) Главное меню редактирования
         if phase == 'choose_action':
             # Cancel
@@ -11351,7 +11473,15 @@ def universal_handler(message):
                 user_data[chat_id] = data
                 return
 
-            updates, errors = parse_flavor_info_payload(category, text)
+            try:
+                count, errors = save_flavor_info_payload(category, text)
+            except Exception as exc:
+                print(f"Flavor information save failed for {category}: {exc}", flush=True)
+                kb = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+                kb.add("⬅️ Back", "❌ Cancel")
+                bot.send_message(chat_id, "Could not save flavor information. Please send the template again.",
+                                 reply_markup=kb)
+                return
             if errors:
                 shown_errors = "\n".join(f"• {error}" for error in errors[:8])
                 if len(errors) > 8:
@@ -11366,43 +11496,13 @@ def universal_handler(message):
                 )
                 return
 
-            with menu_lock:
-                category_snapshot = json.loads(json.dumps(menu[category], ensure_ascii=False))
-                try:
-                    for item, description_ru, description_en, sweet, cooling, sour in updates:
-                        item["description_ru"] = description_ru
-                        item["description_en"] = description_en
-                        item["taste_sweetness"] = sweet
-                        item["taste_cooling"] = cooling
-                        item["taste_sourness"] = sour
-                        item["taste_info_ready"] = True
-                    save_menu_safely()
-                except Exception as exc:
-                    menu[category] = category_snapshot
-                    try:
-                        save_menu_safely()
-                    except Exception as restore_exc:
-                        print(
-                            f"Flavor information restore failed for {category}: {restore_exc}",
-                            flush=True,
-                        )
-                    print(f"Flavor information save failed for {category}: {exc}", flush=True)
-                    kb = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
-                    kb.add("⬅️ Back", "❌ Cancel")
-                    bot.send_message(
-                        chat_id,
-                        "Could not save flavor information. Please send the template again.",
-                        reply_markup=kb,
-                    )
-                    return
-
             data['edit_phase'] = 'choose_action'
             data.pop('edit_cat', None)
             user_data[chat_id] = data
             bot.send_message(
                 chat_id,
                 f"✅ Flavor information saved for {html.escape(category)}. "
-                f"Updated: {len(updates)}.",
+                f"Updated: {count}.",
                 reply_markup=edit_action_keyboard(),
             )
             return
