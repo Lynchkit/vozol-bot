@@ -8,6 +8,7 @@ import random
 import re
 import string
 import sqlite3
+import logging
 import threading
 import math
 import time
@@ -71,7 +72,7 @@ PROOF_REQUIRED_DELIVERY_METHODS = {
     "rub", "dollar", "euro", "uah", "iban", "crypto",
 }
 
-BOT_VERSION = "2026.12.03-multi-item-preorders-v56"
+BOT_VERSION = "2026.12.03-preorder-cart-and-photo-broadcast-v57"
 GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
 # Search context for this Alanya delivery shop; the customer's original text is retained.
 DELIVERY_SEARCH_CONTEXT = os.getenv("DELIVERY_SEARCH_CONTEXT", "Alanya, Antalya, Türkiye").strip()
@@ -599,8 +600,13 @@ if not inventory_view or "preorder_reservation_lines" not in inventory_view[0]:
               FROM preorder_lots l;
         COMMIT;
     """)
-if "contact" not in {row[1] for row in cursor_init.execute("PRAGMA table_info(preorder_reservations)")}:
+reservation_columns = {row[1] for row in cursor_init.execute("PRAGMA table_info(preorder_reservations)")}
+if "contact" not in reservation_columns:
     cursor_init.execute("ALTER TABLE preorder_reservations ADD COLUMN contact TEXT")
+if "contact_message_id" not in reservation_columns:
+    cursor_init.execute("ALTER TABLE preorder_reservations ADD COLUMN contact_message_id INTEGER")
+cursor_init.execute("""CREATE UNIQUE INDEX IF NOT EXISTS preorder_contact_messages
+    ON preorder_reservations(chat_id, contact_message_id) WHERE contact_message_id IS NOT NULL""")
 
 
 # Additive v49 migration: preserve orders, coordinates and notification flags.
@@ -3428,6 +3434,7 @@ def broadcast_message_to_users(source_chat_id: int, source_message_id: int) -> t
                 chat_id=recipient_id,
                 from_chat_id=source_chat_id,
                 message_id=source_message_id,
+                parse_mode="",
             )
             sent += 1
             status_updates.append((1, None, utc_now_iso(), recipient_id))
@@ -3448,6 +3455,116 @@ def broadcast_message_to_users(source_chat_id: int, source_message_id: int) -> t
     cursor_local.close()
     conn_local.close()
     return sent, failed
+
+
+broadcast_lock = threading.Lock()
+
+
+def start_broadcast_draft(chat_id, data, message_id):
+    data["edit_phase"] = "broadcast_message"
+    data["broadcast_draft"] = {"last_input_id": message_id}
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    kb.add("⬅️ Back", "❌ Cancel")
+    bot.send_message(chat_id, tr(chat_id,
+        "Пришлите текст или одно фото с подписью. Можно также прислать фото, а затем текст отдельным "
+        "сообщением. Проверьте предпросмотр и нажмите «✅ SEND TO ALL».",
+        "Send text or one photo with a caption. You can also send a photo first and type its caption next. "
+        "Review the preview, then tap “✅ SEND TO ALL”."),
+        reply_markup=kb)
+
+
+def is_broadcast_input(message):
+    return (message.chat.type == "private" and is_owner(message.from_user.id)
+            and user_data.get(message.chat.id, {}).get("edit_phase") in
+            ("broadcast_message", "broadcast_confirm", "broadcast_sending")
+            and not (message.text or "").startswith("/"))
+
+
+@bot.message_handler(func=is_broadcast_input, content_types=["text", "photo", "contact", "location", "venue"])
+def handle_broadcast_input(message):
+    chat_id = message.chat.id
+    text = message.text or ""
+    with broadcast_lock:
+        data = user_data[chat_id]
+        phase = data.get("edit_phase")
+        draft = data.get("broadcast_draft")
+        if not draft or phase == "broadcast_sending" or message.message_id <= draft["last_input_id"]:
+            return
+        draft["last_input_id"] = message.message_id
+        if text == "❌ Cancel":
+            data.pop("broadcast_draft")
+            data["edit_phase"] = None
+            bot.send_message(chat_id, "Editing cancelled.", reply_markup=types.ReplyKeyboardRemove())
+            return bot.send_message(chat_id, t(chat_id, "choose_category"), reply_markup=get_inline_main_menu(chat_id))
+        if text == "⬅️ Back" and phase == "broadcast_message":
+            data.pop("broadcast_draft")
+            data["edit_phase"] = "choose_action"
+            return bot.send_message(chat_id, "Back to editing menu:", reply_markup=edit_action_keyboard())
+        if phase == "broadcast_confirm" and text in ("⬅️ Back", "✏️ EDIT MESSAGE"):
+            return start_broadcast_draft(chat_id, data, message.message_id)
+        if phase == "broadcast_confirm" and text == "✅ SEND TO ALL":
+            source_id = draft["preview_id"]
+            data["edit_phase"] = "broadcast_sending"
+        else:
+            return preview_broadcast_input(chat_id, data, draft, message)
+
+    try:
+        sent, failed = broadcast_message_to_users(chat_id, source_id)
+        result = tr(chat_id, f"✅ Рассылка завершена. Отправлено: {sent}. Ошибок: {failed}.",
+                    f"✅ Broadcast finished. Sent: {sent}. Failed: {failed}.")
+    except Exception:
+        logging.exception("Broadcast from preview %s interrupted", source_id)
+        result = tr(chat_id, "Рассылка прервалась. Часть получателей могла получить сообщение.",
+                    "Broadcast interrupted. Some recipients may have received the message.")
+    with broadcast_lock:
+        kb = None
+        if data.get("broadcast_draft") is draft and data.get("edit_phase") == "broadcast_sending":
+            data.pop("broadcast_draft")
+            data["edit_phase"] = "choose_action"
+            kb = edit_action_keyboard()
+        bot.send_message(chat_id, result, reply_markup=kb)
+
+
+def preview_broadcast_input(chat_id, data, draft, message):
+    album = getattr(message, "media_group_id", None)
+    if album:
+        if draft.get("album_id") != album:
+            draft["album_id"] = album
+            bot.send_message(chat_id, tr(chat_id, "Пришлите одно фото с подписью.",
+                                         "Please send one photo with a caption."))
+        return
+    is_photo = message.content_type == "photo"
+    if not is_photo and (message.content_type != "text" or not (message.text or "").strip()):
+        return bot.send_message(chat_id, tr(chat_id, "Пришлите текст или фото с подписью.",
+                                            "Please send text or a photo with a caption."))
+    source_id = message.message_id
+    caption_options = {}
+    if not is_photo and draft.get("photo_id"):
+        if len(message.text) > 1024:
+            return bot.send_message(chat_id, tr(chat_id, "Сократите подпись до 1024 символов.",
+                                                "Shorten the caption to 1024 characters."))
+        source_id = draft["photo_id"]
+        caption_options = dict(caption=message.text, caption_entities=message.entities or [])
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    kb.add("✅ SEND TO ALL", "✏️ EDIT MESSAGE")
+    kb.add("⬅️ Back", "❌ Cancel")
+    try:
+        preview = bot.copy_message(chat_id=chat_id, from_chat_id=chat_id, message_id=source_id,
+                                   reply_markup=kb, parse_mode="", **caption_options)
+    except Exception:
+        logging.exception("Could not prepare broadcast preview")
+        return bot.send_message(chat_id, tr(chat_id, "Не удалось подготовить предпросмотр. Пришлите сообщение ещё раз.",
+                                            "Couldn't create the preview. Please send the message again."))
+    old_preview = draft.get("preview_id")
+    draft["preview_id"] = preview.message_id
+    if is_photo:
+        draft["photo_id"] = source_id
+    data["edit_phase"] = "broadcast_confirm"
+    if old_preview:
+        try:
+            bot.delete_message(chat_id, old_preview)
+        except Exception:
+            pass
 
 
 def generate_ref_code(length: int = 6) -> str:
@@ -4089,9 +4206,7 @@ def neon_rating_lines(item: dict, language: str) -> list[str]:
         if text:
             label = en_label if language == "en" else ru_label
             dots = taste_scale_dots(float(text))
-            if language != "en":
-                text = text.replace(".", ",")
-            lines.append(f"{label}: {dots} ({text}/5)")
+            lines.append(f"{label}: {dots}")
     return lines
 
 
@@ -4713,6 +4828,49 @@ def set_preorder_cart_item(db, chat_id, lot_id, quantity, price_tag):
         WHERE preorder_cart_items.quantity<>excluded.quantity""", (chat_id, lot_id, quantity, uuid.uuid4().hex[:12]))
 
 
+def change_preorder_cart_item(chat_id, lot_id, edit_key, action, callback_id):
+    with preorder_db(write=True) as db:
+        item = db.execute("""SELECT c.quantity, l.incoming-l.held AS free, l.shipment_id
+            FROM preorder_cart_items c JOIN preorder_inventory l ON c.lot_id=l.id
+            JOIN preorder_shipments s ON s.id=l.shipment_id AND s.received_at IS NULL
+            WHERE c.chat_id=? AND c.lot_id=? AND c.edit_key=?""", (chat_id, lot_id, edit_key)).fetchone()
+        if not item:
+            raise PreorderCartError("Эта позиция уже изменилась.", "This cart item has changed.")
+        qty = item["quantity"]
+        if action == "cqty":
+            return tr(chat_id, f"В корзине: {qty} шт.", f"In your cart: {qty} pcs")
+        first_click = db.execute("INSERT OR IGNORE INTO preorder_quantity_clicks VALUES (?,?)",
+                                 (item["shipment_id"], callback_id)).rowcount
+        if not first_click:
+            return
+        if action == "cinc" and qty >= item["free"]:
+            return tr(chat_id, f"Доступно для брони: {item['free']} шт.", f"Available to reserve: {item['free']} pcs")
+        if action == "cremove" or (action == "cdec" and qty == 1):
+            db.execute("DELETE FROM preorder_cart_items WHERE chat_id=? AND lot_id=?", (chat_id, lot_id))
+        else:
+            qty += 1 if action == "cinc" else -1
+            db.execute("UPDATE preorder_cart_items SET quantity=? WHERE chat_id=? AND lot_id=?", (qty, chat_id, lot_id))
+
+
+def clear_preorder_cart_screen(chat_id, key, page, call, confirm):
+    with menu_lock, preorder_db(write=True) as db:
+        items = preorder_cart_rows(db, chat_id)
+        if not items or preorder_cart_key(items) != key:
+            raise PreorderCartError("Корзина изменилась. Проверьте её ещё раз.", "Your cart changed. Please review it.")
+        if confirm:
+            db.execute("DELETE FROM preorder_cart_items WHERE chat_id=?", (chat_id,))
+    if confirm:
+        return preorder_cart_screen(chat_id, call)
+    count = sum(i["quantity"] for i in items)
+    amount = accepted_price_text(chat_id, sum(i["quantity"] * i["unit_price"] for i in items), count)
+    kb = types.InlineKeyboardMarkup()
+    kb.row(preorder_button(tr(chat_id, "Да, очистить", "Yes, clear it"), f"po:wipe:{key}:{page}"),
+           preorder_button(tr(chat_id, "Отмена", "Cancel"), f"po:cart:{page}"))
+    text = tr(chat_id, f"<b>Очистить корзину предзаказа?</b>\n\nБудут удалены все {count} шт. на сумму <b>{amount}</b>.",
+              f"<b>Clear your preorder cart?</b>\n\nAll {count} items totaling <b>{amount}</b> will be removed.")
+    render_inline_screen(chat_id, text, kb, call, allow_media_edit=False)
+
+
 def clear_preorder_draft(chat_id, request_key=None, prompt_id=None):
     with preorder_db() as db:
         if request_key is None:
@@ -4728,10 +4886,12 @@ def clear_preorder_draft(chat_id, request_key=None, prompt_id=None):
                        (chat_id, request_key, prompt_id))
 
 
-def create_preorder(chat_id, lot_id, quantity, request_key, price_tag, contact=None, *, from_prompt=None):
+def create_preorder(chat_id, lot_id, quantity, request_key, price_tag, contact=None, *,
+                    from_prompt=None, contact_message_id=None):
     with menu_lock, preorder_db(write=True) as db:
-        previous = db.execute("SELECT id FROM preorder_reservations WHERE chat_id=? AND request_key=?",
-                              (chat_id, request_key)).fetchone()
+        previous = db.execute("""SELECT id FROM preorder_reservations
+            WHERE chat_id=? AND (request_key=? OR contact_message_id=?)""",
+                              (chat_id, request_key, contact_message_id)).fetchone()
         if previous:
             return previous["id"], False
         contact = preorder_contact_value(contact)
@@ -4751,8 +4911,10 @@ def create_preorder(chat_id, lot_id, quantity, request_key, price_tag, contact=N
         first = items[0]
         row = db.execute("""
             INSERT INTO preorder_reservations(lot_id, chat_id, quantity, unit_price, request_key,
-                                              status, created_at, contact) VALUES (?,?,?,?,?,'reserved',?,?)
-        """, (first["lot_id"], chat_id, first["quantity"], first["unit_price"], request_key, utc_now_iso(), contact))
+                                              status, created_at, contact, contact_message_id)
+            VALUES (?,?,?,?,?,'reserved',?,?,?)
+        """, (first["lot_id"], chat_id, first["quantity"], first["unit_price"], request_key,
+              utc_now_iso(), contact, contact_message_id))
         db.executemany("INSERT INTO preorder_extra_items(reservation_id,lot_id,quantity,unit_price) VALUES (?,?,?,?)",
                        [(row.lastrowid, i["lot_id"], i["quantity"], i["unit_price"]) for i in items[1:]])
         db.execute("INSERT INTO preorder_group_cards(reservation_id, group_id) VALUES (?,?)", (row.lastrowid, GROUP_CHAT_ID))
@@ -4928,43 +5090,18 @@ def preorder_total_text(chat_id, items):
     return tr(chat_id, f"Сумма: <b>{amount}₺</b>", f"Total: <b>{amount}₺</b>")
 
 
+preorder_cart_view_locks = tuple(threading.Lock() for _ in range(32))
+
+
 def preorder_cart_screen(chat_id, call=None, page=0, notice=None):
-    kb = types.InlineKeyboardMarkup()
-    with menu_lock, preorder_db() as db:
-        items = preorder_cart_rows(db, chat_id)
-    title = tr(chat_id, "<b>🛒 Корзина предзаказа</b>", "<b>🛒 Preorder cart</b>")
-    lines = [title]
-    if notice:
-        lines.append(html.escape(notice))
-    visible, page, last = preorder_item_page(items, page)
-    for index, item in enumerate(visible, page * PREORDER_ITEMS_PER_PAGE + 1):
-        line = f"{index}. {preorder_line_text(item)}"
-        controls = []
-        if item["free"] > 0:
-            controls.append(preorder_button(tr(chat_id, f"✏️ Количество · {index}", f"✏️ Quantity · {index}"),
-                                            f"po:pick:{item['lot_id']}"))
-        if item["free"] < item["quantity"]:
-            line += tr(chat_id, f"\nСвободно сейчас: {item['free']} шт.", f"\nAvailable now: {item['free']} pcs")
-        lines.append(line)
-        controls.append(preorder_button(tr(chat_id, f"🗑 Убрать · {index}", f"🗑 Remove · {index}"),
-                                        f"po:remove:{item['lot_id']}:{item['edit_key']}:{page}"))
-        kb.row(*controls)
-    preorder_page_arrows(kb, page, last, "po:cart")
-    if items:
-        lines.append(preorder_total_text(chat_id, items))
-        if all(i["quantity"] <= i["free"] for i in items):
-            kb.row(preorder_button(tr(chat_id, "✅ Оформить бронь", "✅ Confirm reservation"),
-                                   "po:checkout:" + preorder_cart_key(items)))
-        else:
-            lines.append(tr(chat_id, "Измените количество или уберите недоступный вкус.",
-                            "Adjust the quantity or remove the unavailable flavor."))
-    else:
-        lines.append(tr(chat_id, "Корзина пока пуста.", "Your cart is empty."))
-    kb.row(preorder_button(tr(chat_id, "➕ Выбрать ещё вкус", "➕ Choose another flavor"), "po:home"))
-    render_inline_screen(chat_id, "\n\n".join(lines), kb, call, allow_media_edit=False)
+    # Read after acquiring the view lock so late Telegram edits show current quantities.
+    with preorder_cart_view_locks[chat_id % len(preorder_cart_view_locks)]:
+        with menu_lock, preorder_db() as db:
+            items = preorder_cart_rows(db, chat_id)
+        render_cart_contents(chat_id, items, call, preorder=True, page=page, notice=notice)
 
 
-def preorder_models_screen(chat_id, admin=False, page=0, call=None, expected=None):
+def preorder_models_screen(chat_id, admin=False, page=0, call=None, expected=None, notice=None):
     kb = types.InlineKeyboardMarkup()
     with menu_lock, preorder_db() as db:
         shipment = open_shipment(db)
@@ -4993,11 +5130,16 @@ def preorder_models_screen(chat_id, admin=False, page=0, call=None, expected=Non
                 low, high = min(prices), max(prices)
                 price = format_money(low) if low == high else f"{format_money(low)}–{format_money(high)}"
                 buttons.append(preorder_button(f"{name} · {price}₺", f"po:f:{shipment}:{key}:0"))
-            text = tr(chat_id, "<b>📦 Предзаказ</b>\n\nВыберите модель в пути, чтобы посмотреть вкусы и забронировать.",
-                      "<b>📦 Preorder</b>\n\nChoose an incoming model to see its flavors and reserve.")
+            text = tr(chat_id,
+                      "<b>📦 Предзаказ</b>\n\nЗдесь вы можете посмотреть, какие модели и вкусы ожидаются "
+                      "в следующей поставке, и заранее забронировать свой любимый вкус.",
+                      "<b>📦 Preorder</b>\n\nSee which models and flavors are coming in the next shipment "
+                      "and reserve your favorite flavor in advance.")
             if not buttons:
-                text = tr(chat_id, "<b>📦 Предзаказ</b>\n\nСейчас нет товаров, доступных для брони.",
-                          "<b>📦 Preorder</b>\n\nThere are no items available to reserve right now.")
+                text += tr(chat_id, "\n\nСейчас нет товаров, доступных для брони.",
+                           "\n\nThere are no items available to reserve right now.")
+            if notice:
+                text = html.escape(notice) + "\n\n" + text
             route = f"po:models:{shipment}"
     preorder_page(kb, buttons, page, route)
     if admin:
@@ -5436,8 +5578,7 @@ def preorder_booking_action(chat_id, parts, call):
                 request_key=excluded.request_key,price_tag=excluded.price_tag,prompt_message_id=excluded.prompt_message_id""",
                        (chat_id, lot_id, quantity, request_key, price_tag, pending))
     if previous:
-        clear_preorder_draft(chat_id)
-        return preorder_card_screen(chat_id, False, previous["id"], call)
+        return
     visible, _, last = preorder_item_page(items, 0)
     lines = [preorder_line_text(item) for item in visible]
     if last:
@@ -5468,6 +5609,9 @@ def preorder_booking_action(chat_id, parts, call):
 def handle_preorder_contact(message):
     chat_id = message.chat.id
     with preorder_db() as db:
+        if db.execute("SELECT 1 FROM preorder_reservations WHERE chat_id=? AND contact_message_id=?",
+                      (chat_id, message.message_id)).fetchone():
+            return
         draft = db.execute("SELECT * FROM preorder_contact_drafts WHERE chat_id=?", (chat_id,)).fetchone()
     if not draft:
         return ContinueHandling()
@@ -5492,24 +5636,21 @@ def handle_preorder_contact(message):
         return bot.send_message(chat_id, tr(chat_id, exc.ru, exc.en))
     try:
         reservation_id, created = create_preorder(chat_id, draft["lot_id"], draft["quantity"], request_key,
-                                                 draft["price_tag"], contact, from_prompt=prompt_id)
+                                                 draft["price_tag"], contact, from_prompt=prompt_id,
+                                                 contact_message_id=message.message_id)
     except PreorderError as exc:
         clear_preorder_draft(chat_id, request_key, prompt_id)
         if request_key.startswith("cart-"):
             return preorder_cart_screen(chat_id, notice=tr(chat_id, exc.ru, exc.en))
-        bot.send_message(chat_id, tr(chat_id, exc.ru, exc.en))
-        return preorder_models_screen(chat_id)
+        return preorder_models_screen(chat_id, notice=tr(chat_id, exc.ru, exc.en))
+    if not created:
+        return
+    sync_preorder_group_cards(reservation_id)
+    preorder_card_screen(chat_id, False, reservation_id, None)
     try:
-        bot.edit_message_reply_markup(chat_id=chat_id, message_id=prompt_id, reply_markup=None)
+        bot.delete_message(chat_id, prompt_id)
     except Exception:
         pass
-    if created:
-        sync_preorder_group_cards(reservation_id)
-        with preorder_db() as db:
-            row = preorder_reservation(db, reservation_id, ADMIN_ID, True)
-        preorder_notice(ADMIN_ID, "🔔 Новая бронь\n\n" + preorder_card(ADMIN_ID, row, True),
-                        preorder_button("Открыть бронь", f"pa:r:{reservation_id}"))
-    preorder_card_screen(chat_id, False, reservation_id, None)
 
 
 def change_preorder_status(chat_id, admin, reservation_id, action):
@@ -5590,8 +5731,19 @@ def handle_preorder_callback(call):
         user_data[chat_id]["edit_phase"] = "choose_action"
         if action in ("inc", "dec", "edit"):
             return preorder_quantity_button(call, parts)
-    bot.answer_callback_query(call.id)
     try:
+        if not admin and action in ("cqty", "cinc", "cdec", "cremove"):
+            try:
+                lot_id, page = int(parts[2]), int(parts[4])
+                feedback = change_preorder_cart_item(chat_id, lot_id, parts[3], action, call.id)
+            except (ValueError, IndexError, OverflowError, PreorderCartError):
+                bot.answer_callback_query(call.id, tr(chat_id, "Корзина изменилась.", "Your cart changed."))
+                return preorder_cart_screen(chat_id, call)
+            bot.answer_callback_query(call.id, feedback)
+            if action != "cqty":
+                preorder_cart_screen(chat_id, call, page)
+            return
+        bot.answer_callback_query(call.id)
         if action == "home":
             preorder_models_screen(chat_id, admin, call=call)
         elif action == "models":
@@ -5611,6 +5763,8 @@ def handle_preorder_callback(call):
                                      int(parts[5]) if len(parts) > 5 else 0)
         elif not admin and action == "cart":
             preorder_cart_screen(chat_id, call, int(parts[2]))
+        elif not admin and action in ("clear", "wipe"):
+            clear_preorder_cart_screen(chat_id, parts[2], int(parts[3]), call, confirm=action == "wipe")
         elif not admin and action == "add":
             with menu_lock, preorder_db(write=True) as db:
                 set_preorder_cart_item(db, chat_id, int(parts[2]), int(parts[3]), parts[4])
@@ -5640,7 +5794,7 @@ def handle_preorder_callback(call):
                 else tr(chat_id, "Кнопка устарела.", "This button has expired."))
         if isinstance(exc, PreorderCartError) or action == "add":
             if action in ("book", "checkout"):
-                clear_preorder_draft(chat_id)
+                clear_preorder_draft(chat_id, parts[2] if action == "checkout" else parts[4])
             return preorder_cart_screen(chat_id, call, notice=text)
         kb = types.InlineKeyboardMarkup()
         kb.row(preorder_button(tr(chat_id, "⬅️ Предзаказ", "⬅️ Preorder"), parts[0] + ":home"))
@@ -6165,96 +6319,68 @@ def find_cart_group(chat_id: int, token: str):
 
 
 def send_cart(chat_id: int, call=None) -> None:
-    items_list = get_grouped_cart(chat_id)
-    if not items_list:
-        kb = types.InlineKeyboardMarkup(row_width=1)
-        kb.add(types.InlineKeyboardButton(
-            text=tr(chat_id, "➕ Перейти к товарам", "➕ Browse products"),
-            callback_data="go_back_to_categories",
-        ))
-        kb.add(types.InlineKeyboardButton(
-            text=tr(chat_id, "👤 Профиль", "👤 Profile"),
-            callback_data="profile",
-        ))
-        render_inline_screen(
-            chat_id,
-            tr(
-                chat_id,
-                "<b>🛒 Ваша корзина</b>\n\nКорзина пока пуста.",
-                "<b>🛒 Your cart</b>\n\nYour cart is empty.",
-            ),
-            kb,
-            call,
-            allow_media_edit=False,
-        )
-        return
+    items = [dict(category=category, name=flavor, unit_price=price, quantity=qty)
+             for (category, flavor, price), qty in get_grouped_cart(chat_id)]
+    render_cart_contents(chat_id, items, call)
 
-    text_lines = [tr(chat_id, "<b>🛒 Ваша корзина</b>", "<b>🛒 Your cart</b>"), ""]
-    total = 0
-    total_qty = 0
-    for idx, ((cat, flavor, price), qty) in enumerate(items_list, start=1):
-        line_total = float(price) * qty
-        total += line_total
-        total_qty += qty
-        text_lines.extend([
-            f"<b>{idx}. {html.escape(str(cat))}</b>",
-            f"   {html.escape(str(flavor))}",
-            f"   {format_money(price)}₺ × {qty} = <b>{format_money(line_total)}₺</b>",
-            "",
-        ])
 
-    total_all = accepted_price_text(chat_id, total, total_qty)
-    text_lines.append(
-        tr(
-            chat_id,
-            f"Всего: {total_qty} шт.\n<b>К оплате: {total_all}</b>",
-            f"Items: {total_qty} pcs\n<b>Amount due: {total_all}</b>",
-        )
-    )
-
+def render_cart_contents(chat_id, items, call, *, preorder=False, page=0, notice=None):
     kb = types.InlineKeyboardMarkup(row_width=4)
-    for idx, ((cat, flavor, _price), qty) in enumerate(items_list, start=1):
-        token = product_token(cat, flavor)
-        item_label = f"{idx}. {flavor}"
-        if len(item_label) > 48:
-            item_label = item_label[:45] + "…"
-        kb.add(types.InlineKeyboardButton(
-            text=item_label,
-            callback_data=f"cart_qty|{token}",
-        ))
-        kb.add(
-            types.InlineKeyboardButton(text="➖", callback_data=f"cart_dec|{token}"),
-            types.InlineKeyboardButton(
-                text=tr(chat_id, f"{qty} шт.", f"{qty} pcs"),
-                callback_data=f"cart_qty|{token}",
-            ),
-            types.InlineKeyboardButton(text="➕", callback_data=f"cart_inc|{token}"),
-            types.InlineKeyboardButton(text="🗑", callback_data=f"cart_remove|{token}"),
-        )
+    if preorder:
+        title = tr(chat_id, "<b>🛒 Корзина предзаказа</b>", "<b>🛒 Preorder cart</b>")
+        browse = "po:home"
+    else:
+        title = tr(chat_id, "<b>🛒 Ваша корзина</b>", "<b>🛒 Your cart</b>")
+        browse = "go_back_to_categories"
+    lines = [title, ""]
+    if notice:
+        lines.extend([html.escape(notice), ""])
+    if not items:
+        lines.append(tr(chat_id, "Корзина пока пуста.", "Your cart is empty."))
+        kb.row(preorder_button(tr(chat_id, "➕ Перейти к товарам", "➕ Browse products"), browse))
+        if not preorder:
+            kb.row(preorder_button(tr(chat_id, "👤 Профиль", "👤 Profile"), "profile"))
+        return render_inline_screen(chat_id, "\n".join(lines), kb, call, allow_media_edit=False)
 
-    kb.add(types.InlineKeyboardButton(
-        text=tr(
-            chat_id,
-            f"✅ Оформить · {format_money(total)}₺",
-            f"✅ Checkout · {format_money(total)}₺",
-        ),
-        callback_data="finish_order",
-    ))
-    kb.add(types.InlineKeyboardButton(
-        text=tr(chat_id, "➕ Продолжить покупки", "➕ Continue shopping"),
-        callback_data="go_back_to_categories",
-    ))
-    kb.add(types.InlineKeyboardButton(
-        text=tr(chat_id, "🗑 Очистить корзину", "🗑 Clear cart"),
-        callback_data="clear_cart",
-    ))
-    render_inline_screen(
-        chat_id,
-        "\n".join(text_lines),
-        kb,
-        call,
-        allow_media_edit=False,
-    )
+    visible, page, last = preorder_item_page(items, page) if preorder else (items, 0, 0)
+    for index, item in enumerate(visible, page * PREORDER_ITEMS_PER_PAGE + 1):
+        category, flavor = item["category"], item["name"]
+        qty, price = item["quantity"], item["unit_price"]
+        display_category = str(category)[:100] if preorder else str(category)
+        display_flavor = str(flavor)[:120] if preorder else str(flavor)
+        lines.extend([f"<b>{index}. {html.escape(display_category)}</b>", f"   {html.escape(display_flavor)}",
+                      f"   {format_money(price)}₺ × {qty} = <b>{format_money(float(price) * qty)}₺</b>"])
+        if preorder:
+            action = f"po:c{{}}:{item['lot_id']}:{item['edit_key']}:{page}"
+            if qty > item["free"]:
+                lines.append(tr(chat_id, f"Свободно сейчас: {item['free']} шт.", f"Available now: {item['free']} pcs"))
+        else:
+            action = f"cart_{{}}|{product_token(category, flavor)}"
+        lines.append("")
+        label = f"{index}. {flavor}"
+        kb.row(preorder_button(label if len(label) <= 48 else label[:45] + "…", action.format("qty")))
+        kb.row(preorder_button("➖", action.format("dec")),
+               preorder_button(tr(chat_id, f"{qty} шт.", f"{qty} pcs"), action.format("qty")),
+               preorder_button("➕", action.format("inc")), preorder_button("🗑", action.format("remove")))
+    if last:
+        preorder_page_arrows(kb, page, last, "po:cart")
+
+    qty = sum(i["quantity"] for i in items)
+    total = sum(float(i["unit_price"]) * i["quantity"] for i in items)
+    total_all = accepted_price_text(chat_id, total, qty)
+    amount_label = tr(chat_id, "Сумма брони", "Reservation total") if preorder else tr(chat_id, "К оплате", "Amount due")
+    lines.extend([tr(chat_id, f"Всего: {qty} шт.", f"Items: {qty} pcs"), f"<b>{amount_label}: {total_all}</b>"])
+    cart_key = preorder_cart_key(items) if preorder else None
+    if preorder and any(i["quantity"] > i["free"] for i in items):
+        lines.append(tr(chat_id, "Измените количество или уберите недоступный вкус.",
+                        "Adjust the quantity or remove the unavailable flavor."))
+    else:
+        kb.row(preorder_button(tr(chat_id, f"✅ Оформить · {format_money(total)}₺", f"✅ Checkout · {format_money(total)}₺"),
+                               f"po:checkout:{cart_key}" if preorder else "finish_order"))
+    kb.row(preorder_button(tr(chat_id, "➕ Продолжить покупки", "➕ Continue shopping"), browse))
+    kb.row(preorder_button(tr(chat_id, "🗑 Очистить корзину", "🗑 Clear cart"),
+                           f"po:clear:{cart_key}:{page}" if preorder else "clear_cart"))
+    render_inline_screen(chat_id, "\n".join(lines), kb, call, allow_media_edit=False)
 
 
 @ensure_user
@@ -11300,16 +11426,8 @@ def universal_handler(message):
                 return
 
             if text == "MESSAGE":
-                data['edit_phase'] = 'broadcast_message'
-                data.pop('broadcast_source_message_id', None)
-                kb = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
-                kb.add("⬅️ Back", "❌ Cancel")
-                bot.send_message(
-                    chat_id,
-                    "Write the message that should be sent to all bot users:",
-                    reply_markup=kb,
-                )
-                user_data[chat_id] = data
+                with broadcast_lock:
+                    start_broadcast_draft(chat_id, data, message.message_id)
                 return
 
             bot.send_message(chat_id, "Choose action:", reply_markup=edit_action_keyboard())
@@ -11566,85 +11684,6 @@ def universal_handler(message):
                 f"✅ Promo code {promo_code} created: {discount_amount}₺ discount, "
                 f"{usage_limit} different users, valid for {validity_days} days.\n"
                 f"Expires: {expires_local.strftime('%d.%m.%Y %H:%M')} (Türkiye time).",
-                reply_markup=edit_action_keyboard(),
-            )
-            user_data[chat_id] = data
-            return
-
-        # 1.1) Текст массовой рассылки
-        if phase == 'broadcast_message':
-            if text == "⬅️ Back":
-                data['edit_phase'] = 'choose_action'
-                bot.send_message(chat_id, "Back to editing menu:", reply_markup=edit_action_keyboard())
-                user_data[chat_id] = data
-                return
-            if text == "❌ Cancel":
-                data['edit_phase'] = None
-                data.pop('broadcast_source_message_id', None)
-                bot.send_message(chat_id, "Editing cancelled.", reply_markup=types.ReplyKeyboardRemove())
-                bot.send_message(
-                    chat_id,
-                    t(chat_id, "choose_category"),
-                    reply_markup=get_inline_main_menu(chat_id),
-                )
-                user_data[chat_id] = data
-                return
-            if message.content_type != 'text' or not text.strip():
-                bot.send_message(chat_id, "Please send a non-empty text message.")
-                return
-
-            data['broadcast_source_message_id'] = message.message_id
-            data['edit_phase'] = 'broadcast_confirm'
-            kb = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
-            kb.add("✅ SEND TO ALL", "✏️ EDIT MESSAGE")
-            kb.add("⬅️ Back", "❌ Cancel")
-            bot.send_message(
-                chat_id,
-                f"Preview:\n\n{html.escape(text)}\n\nSend this message to every registered user?",
-                reply_markup=kb,
-            )
-            user_data[chat_id] = data
-            return
-
-        # 1.2) Подтверждение массовой рассылки
-        if phase == 'broadcast_confirm':
-            if text in ("⬅️ Back", "✏️ EDIT MESSAGE"):
-                data['edit_phase'] = 'broadcast_message'
-                data.pop('broadcast_source_message_id', None)
-                kb = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
-                kb.add("⬅️ Back", "❌ Cancel")
-                bot.send_message(chat_id, "Write the new message:", reply_markup=kb)
-                user_data[chat_id] = data
-                return
-            if text == "❌ Cancel":
-                data['edit_phase'] = None
-                data.pop('broadcast_source_message_id', None)
-                bot.send_message(chat_id, "Editing cancelled.", reply_markup=types.ReplyKeyboardRemove())
-                bot.send_message(
-                    chat_id,
-                    t(chat_id, "choose_category"),
-                    reply_markup=get_inline_main_menu(chat_id),
-                )
-                user_data[chat_id] = data
-                return
-            if text != "✅ SEND TO ALL":
-                bot.send_message(chat_id, "Confirm the broadcast or edit the message.")
-                return
-
-            source_message_id = data.get('broadcast_source_message_id')
-            if not source_message_id:
-                data['edit_phase'] = 'broadcast_message'
-                bot.send_message(chat_id, "Message was not saved. Please write it again.")
-                user_data[chat_id] = data
-                return
-
-            bot.send_message(chat_id, "⏳ Sending broadcast...", reply_markup=types.ReplyKeyboardRemove())
-            sent, failed = broadcast_message_to_users(chat_id, source_message_id)
-            data.pop('broadcast_source_message_id', None)
-            data['edit_phase'] = 'choose_action'
-            bot.send_message(
-                chat_id,
-                f"✅ Broadcast finished. Sent: {sent}. Failed: {failed}.",
                 reply_markup=edit_action_keyboard(),
             )
             user_data[chat_id] = data
