@@ -13,6 +13,8 @@ import math
 import time
 import uuid
 from functools import wraps
+from contextlib import contextmanager
+from copy import deepcopy
 import pytz
 from urllib.parse import urlencode, urlparse, parse_qs
 
@@ -68,7 +70,7 @@ PROOF_REQUIRED_DELIVERY_METHODS = {
     "rub", "dollar", "euro", "uah", "iban", "crypto",
 }
 
-BOT_VERSION = "2026.10.19-order-points-cleanup-v51"
+BOT_VERSION = "2026.12.03-preorder-reservations-v52"
 GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
 # Search context for this Alanya delivery shop; the customer's original text is retained.
 DELIVERY_SEARCH_CONTEXT = os.getenv("DELIVERY_SEARCH_CONTEXT", "Alanya, Antalya, Türkiye").strip()
@@ -501,6 +503,52 @@ cursor_init.executescript("""
     END;
 """)
 
+cursor_init.executescript("""
+    CREATE TABLE IF NOT EXISTS preorder_shipments (
+        id INTEGER PRIMARY KEY,
+        received_at TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS preorder_one_open_shipment
+        ON preorder_shipments((1)) WHERE received_at IS NULL;
+    INSERT INTO preorder_shipments(received_at)
+        SELECT NULL WHERE NOT EXISTS (SELECT 1 FROM preorder_shipments WHERE received_at IS NULL);
+    CREATE TABLE IF NOT EXISTS preorder_lots (
+        id INTEGER PRIMARY KEY,
+        shipment_id INTEGER NOT NULL REFERENCES preorder_shipments(id),
+        model_key TEXT NOT NULL,
+        category TEXT NOT NULL,
+        flavor TEXT NOT NULL,
+        flavor_key TEXT NOT NULL,
+        model_json TEXT NOT NULL,
+        flavor_json TEXT NOT NULL,
+        incoming INTEGER NOT NULL CHECK(incoming >= 0),
+        UNIQUE(shipment_id, model_key, flavor_key)
+    );
+    CREATE TABLE IF NOT EXISTS preorder_reservations (
+        id INTEGER PRIMARY KEY,
+        lot_id INTEGER NOT NULL REFERENCES preorder_lots(id),
+        chat_id INTEGER NOT NULL,
+        quantity INTEGER NOT NULL CHECK(quantity > 0),
+        unit_price REAL NOT NULL,
+        request_key TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('reserved', 'ready', 'cancelled', 'collected')),
+        created_at TEXT NOT NULL,
+        UNIQUE(chat_id, request_key)
+    );
+    CREATE INDEX IF NOT EXISTS preorder_lot_holds ON preorder_reservations(lot_id, status);
+    CREATE INDEX IF NOT EXISTS preorder_customer_holds ON preorder_reservations(chat_id, status);
+    CREATE VIEW IF NOT EXISTS preorder_inventory AS
+        SELECT l.*, COALESCE((SELECT SUM(r.quantity) FROM preorder_reservations r
+                               WHERE r.lot_id=l.id AND r.status='reserved'), 0) AS held
+          FROM preorder_lots l;
+    CREATE TABLE IF NOT EXISTS preorder_stock_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lot_id INTEGER NOT NULL REFERENCES preorder_lots(id),
+        quantity INTEGER NOT NULL CHECK(quantity > 0)
+    );
+""")
+
+
 # Additive v49 migration: preserve orders, coordinates and notification flags.
 for delivery_table, delivery_columns in (
     ("delivery_tracking", (("destination_revision", "INTEGER NOT NULL DEFAULT 0"),
@@ -552,14 +600,15 @@ translations = load_json(LANG_PATH)
 menu_lock = threading.RLock()
 
 
-def save_menu_safely() -> None:
+def save_menu_safely(catalog=None) -> None:
     """Атомарно сохраняет каталог, не оставляя частично записанный JSON."""
-    temporary_path = f"{MENU_PATH}.tmp"
-    with open(temporary_path, "w", encoding="utf-8") as file_obj:
-        json.dump(menu, file_obj, ensure_ascii=False, indent=2)
-        file_obj.flush()
-        os.fsync(file_obj.fileno())
-    os.replace(temporary_path, MENU_PATH)
+    with menu_lock:
+        temporary_path = f"{MENU_PATH}.tmp"
+        with open(temporary_path, "w", encoding="utf-8") as file_obj:
+            json.dump(menu if catalog is None else catalog, file_obj, ensure_ascii=False, indent=2)
+            file_obj.flush()
+            os.fsync(file_obj.fileno())
+        os.replace(temporary_path, MENU_PATH)
 
 
 def blank_flavor_item(flavor_name: str) -> dict:
@@ -3544,6 +3593,10 @@ def get_inline_main_menu(chat_id: int, show_language: bool = False) -> types.Inl
         callback_data="profile",
     ))
     kb.add(types.InlineKeyboardButton(
+        text=tr(chat_id, "📦 Предзаказ", "📦 Preorder"),
+        callback_data="po:home",
+    ))
+    kb.add(types.InlineKeyboardButton(
         text=tr(chat_id, "📢 Новости и акции", "📢 News and promotions"),
         url="https://t.me/vozol_alanya",
     ))
@@ -3801,6 +3854,7 @@ def edit_action_keyboard() -> types.ReplyKeyboardMarkup:
     kb.add("💲 Fix Price", "📋 Full Flavor List", "🔄 Actual Tastes")
     kb.add("❓ Flavor Information")
     kb.add("🖼️ Add Category Picture")
+    kb.add(PREORDER_EDIT, PREORDER_RECEIVE)
     kb.add("📦 New Supply", "MESSAGE")
     kb.add("PROMO CREATE")
     kb.add("⬅️ Back", "❌ Cancel")
@@ -4287,6 +4341,624 @@ def handle_actual_tastes_done(call):
     bot.answer_callback_query(call.id, "Saved")
     disable_inline_keyboard(call)
     bot.send_message(chat_id, "Back to editing menu:", reply_markup=edit_action_keyboard())
+
+class PreorderError(Exception):
+    def __init__(self, ru, en):
+        super().__init__(ru)
+        self.ru, self.en = ru, en
+
+
+@contextmanager
+def preorder_db(*, write=False):
+    db = get_db_connection()
+    db.row_factory = sqlite3.Row
+    try:
+        with db:
+            if write:
+                db.execute("BEGIN IMMEDIATE")
+            yield db
+    finally:
+        db.close()
+
+
+def open_shipment(db):
+    return db.execute("SELECT id FROM preorder_shipments WHERE received_at IS NULL").fetchone()["id"]
+
+
+def require_open_shipment(db, shipment_id):
+    if open_shipment(db) != shipment_id:
+        raise PreorderError("Эту поставку уже приняли. Откройте меню заново.",
+                            "This shipment has already arrived. Reopen the menu.")
+
+
+def preorder_model_name(lot, catalog=None):
+    catalog = menu if catalog is None else catalog
+    for name, model in catalog.items():
+        if model.get("preorder_model_id") == lot["model_key"]:
+            return name
+    if lot["category"] in catalog:
+        return lot["category"]
+    return next((name for name in catalog if name.casefold() == lot["category"].casefold()),
+                lot["category"])
+
+
+def preorder_model_key(db, shipment_id, category):
+    model_key = menu[category].get("preorder_model_id")
+    if model_key:
+        return model_key
+    # The catalog entry may have been deleted and added again under the same name.
+    for lot in db.execute("SELECT DISTINCT model_key, category FROM preorder_lots WHERE shipment_id=?",
+                          (shipment_id,)):
+        if preorder_model_name(lot) == category:
+            return lot["model_key"]
+    return None
+
+
+def set_preorder_quantity(shipment_id, product_id, quantity):
+    if quantity < 0:
+        raise PreorderError("Введите целое число от нуля.", "Enter a non-negative whole number.")
+    with menu_lock, preorder_db(write=True) as db:
+        require_open_shipment(db, shipment_id)
+        product = resolve_product(product_id)
+        if not product:
+            raise PreorderError("Вкус удалён из каталога.", "This flavor was removed from the catalog.")
+        category, item = product
+        flavor = item["flavor"]
+        flavor_key = flavor.strip().casefold()
+        model = menu[category]
+        model_key = preorder_model_key(db, shipment_id, category) or uuid.uuid4().hex[:16]
+        lot = db.execute("SELECT id, held FROM preorder_inventory "
+                         "WHERE shipment_id=? AND model_key=? AND flavor_key=?",
+                         (shipment_id, model_key, flavor_key)).fetchone()
+        held = lot["held"] if lot else 0
+        if quantity < held:
+            raise PreorderError(f"Уже забронировано {held} шт. Введите не меньше {held}.",
+                                f"{held} units are already reserved. Enter at least {held}.")
+        if not lot and not quantity:
+            return
+        if model.get("preorder_model_id") != model_key:
+            # The ID stays on the model when /change renames it.
+            model["preorder_model_id"] = model_key
+            try:
+                save_menu_safely()
+            except Exception:
+                model.pop("preorder_model_id", None)
+                raise
+        model_info = {key: value for key, value in model.items() if key != "flavors"}
+        db.execute("""
+            INSERT INTO preorder_lots(shipment_id, model_key, category, flavor, flavor_key,
+                                      model_json, flavor_json, incoming) VALUES (?,?,?,?,?,?,?,?)
+            ON CONFLICT(shipment_id, model_key, flavor_key) DO UPDATE SET
+                category=excluded.category, flavor=excluded.flavor, model_json=excluded.model_json,
+                flavor_json=excluded.flavor_json, incoming=excluded.incoming
+        """, (shipment_id, model_key, category, flavor, flavor_key, json.dumps(model_info, ensure_ascii=False),
+              json.dumps(item, ensure_ascii=False), quantity))
+
+
+def available_preorder_lot(db, lot_id):
+    lot = db.execute("""
+        SELECT i.* FROM preorder_inventory i JOIN preorder_shipments s ON s.id=i.shipment_id
+        WHERE i.id=? AND s.received_at IS NULL AND i.incoming > 0
+    """, (lot_id,)).fetchone()
+    if not lot:
+        raise PreorderError("Эта позиция уже недоступна для брони. Откройте «Предзаказ».",
+                            "This item is no longer available. Reopen Preorder.")
+    return lot
+
+
+def create_preorder(chat_id, lot_id, quantity, request_key, price_tag):
+    with preorder_db(write=True) as db:
+        previous = db.execute("SELECT id FROM preorder_reservations WHERE chat_id=? AND request_key=?",
+                              (chat_id, request_key)).fetchone()
+        if previous:
+            return previous["id"], False
+        lot = available_preorder_lot(db, lot_id)
+        free = lot["incoming"] - lot["held"]
+        if not 0 < quantity <= free:
+            raise PreorderError(f"Свободно {free} шт. Откройте выбор количества заново.",
+                                f"{free} units available. Reopen the quantity selector.")
+        price = json.loads(lot["model_json"]).get("price", 0)
+        if _stable_token(str(price))[:8] != price_tag:
+            raise PreorderError("Цена изменилась. Проверьте бронь ещё раз.",
+                                "The price has changed. Review the reservation again.")
+        row = db.execute("""
+            INSERT INTO preorder_reservations(lot_id, chat_id, quantity, unit_price, request_key,
+                                              status, created_at) VALUES (?,?,?,?,?,'reserved',?)
+        """, (lot_id, chat_id, quantity, price, request_key, utc_now_iso()))
+        return row.lastrowid, True
+
+
+def receive_preorder_shipment(shipment_id):
+    with preorder_db(write=True) as db:
+        require_open_shipment(db, shipment_id)
+        lots = db.execute("SELECT * FROM preorder_inventory WHERE shipment_id=? AND incoming>0",
+                          (shipment_id,)).fetchall()
+        if not lots:
+            raise PreorderError("В поставке пока нет товаров.", "This shipment is empty.")
+        customers = [r[0] for r in db.execute("""
+            SELECT DISTINCT r.chat_id FROM preorder_reservations r JOIN preorder_lots l ON l.id=r.lot_id
+            WHERE l.shipment_id=? AND r.status='reserved'
+        """, (shipment_id,))]
+        total = sum(lot["incoming"] for lot in lots)
+        held = sum(lot["held"] for lot in lots)
+        db.executemany("INSERT INTO preorder_stock_events(lot_id, quantity) VALUES (?,?)",
+                       [(lot["id"], lot["incoming"] - lot["held"]) for lot in lots
+                        if lot["incoming"] > lot["held"]])
+        db.execute("""UPDATE preorder_reservations SET status='ready' WHERE status='reserved'
+                      AND lot_id IN (SELECT id FROM preorder_lots WHERE shipment_id=?)""", (shipment_id,))
+        db.execute("UPDATE preorder_shipments SET received_at=? WHERE id=?", (utc_now_iso(), shipment_id))
+        db.execute("INSERT INTO preorder_shipments(received_at) VALUES (NULL)")
+        return total, held, customers
+
+
+def preorder_reservation(db, reservation_id, viewer_id, admin):
+    row = db.execute("""
+        SELECT r.*, l.category, l.model_key, l.flavor, u.username, u.first_name, u.last_name, u.last_contact
+          FROM preorder_reservations r JOIN preorder_lots l ON l.id=r.lot_id
+          LEFT JOIN users u ON u.chat_id=r.chat_id WHERE r.id=?
+    """, (reservation_id,)).fetchone()
+    if not row or (admin and not is_owner(viewer_id)) or (not admin and row["chat_id"] != viewer_id):
+        raise PreorderError("Бронь не найдена.", "Reservation not found.")
+    return row
+
+
+def update_preorder_reservation(reservation_id, actor_id, admin, status):
+    with preorder_db(write=True) as db:
+        row = preorder_reservation(db, reservation_id, actor_id, admin)
+        if status == "collected":
+            if not admin or row["status"] != "ready":
+                raise PreorderError("Выдать можно только прибывшую бронь.", "Only arrived items can be collected.")
+        elif status != "cancelled" or row["status"] not in ("reserved", "ready"):
+            raise PreorderError("Эта бронь уже закрыта.", "This reservation is already closed.")
+        if status == "cancelled" and row["status"] == "ready":
+            db.execute("INSERT INTO preorder_stock_events(lot_id, quantity) VALUES (?,?)",
+                       (row["lot_id"], row["quantity"]))
+        db.execute("UPDATE preorder_reservations SET status=? WHERE id=?", (status, reservation_id))
+        return row
+
+
+def credit_preorder_event(catalog, event):
+    category = preorder_model_name(event, catalog)
+    if category not in catalog:
+        catalog[category] = {**json.loads(event["model_json"]), "flavors": []}
+    flavors = catalog[category].setdefault("flavors", [])
+    item = next((f for f in flavors if f["flavor"].strip().casefold() == event["flavor_key"]), None)
+    if item is None:
+        item = json.loads(event["flavor_json"])
+        item["stock"] = 0
+        item.pop("preorder_stock_event", None)
+        flavors.append(item)
+    if int(item.get("preorder_stock_event", 0)) < event["event_id"]:
+        item["stock"] = int(item.get("stock", 0) or 0) + event["quantity"]
+        # This marker and stock reach disk in the same atomic replacement.
+        item["preorder_stock_event"] = event["event_id"]
+
+
+def apply_preorder_stock():
+    """Replay committed receipts/cancellations exactly once into the existing JSON stock."""
+    with menu_lock, preorder_db() as db:
+        if not db.execute("SELECT 1 FROM preorder_stock_events LIMIT 1").fetchone():
+            return
+        db.execute("BEGIN IMMEDIATE")
+        events = db.execute("""
+            SELECT e.id AS event_id, e.quantity, l.* FROM preorder_stock_events e
+            JOIN preorder_lots l ON l.id=e.lot_id ORDER BY e.id
+        """).fetchall()
+        if not events:
+            return
+        catalog = deepcopy(menu)
+        for event in events:
+            credit_preorder_event(catalog, event)
+        save_menu_safely(catalog)
+        for event in events:
+            credit_preorder_event(menu, event)
+        db.execute("DELETE FROM preorder_stock_events WHERE id<=?", (events[-1]["event_id"],))
+
+
+PREORDER_EDIT = "📝 Редактировать предзаказ"
+PREORDER_RECEIVE = "📦 Доставка прибыла"
+
+
+def preorder_button(text, data):
+    return types.InlineKeyboardButton(text=text, callback_data=data)
+
+
+def preorder_page(kb, buttons, page, route):
+    size = ACTUAL_TASTES_PAGE_SIZE
+    last = max(0, (len(buttons) - 1) // size)
+    page = max(0, min(page, last))
+    for button in buttons[page * size:(page + 1) * size]:
+        kb.row(button)
+    arrows = []
+    if page:
+        arrows.append(preorder_button("◀", f"{route}:{page - 1}"))
+    if page < last:
+        arrows.append(preorder_button("▶", f"{route}:{page + 1}"))
+    if arrows:
+        kb.row(*arrows)
+
+
+def preorder_list_button(chat_id, admin=False):
+    if admin:
+        return preorder_button("📋 Брони покупателей", "pa:list:0")
+    return preorder_button(tr(chat_id, "📋 Мои брони", "📋 My reservations"), "po:list:0")
+
+
+def preorder_models_screen(chat_id, admin=False, page=0, call=None, expected=None):
+    kb = types.InlineKeyboardMarkup()
+    with menu_lock, preorder_db() as db:
+        shipment = open_shipment(db)
+        if expected is not None:
+            require_open_shipment(db, expected)
+        lots = db.execute("SELECT * FROM preorder_inventory WHERE shipment_id=? AND incoming>0 ORDER BY id",
+                          (shipment,)).fetchall()
+        counts = {}
+        for lot in lots:
+            category = preorder_model_name(lot)
+            counts[category] = counts.get(category, 0) + lot["incoming"]
+        if admin:
+            buttons = [preorder_button(f"{name[:48]} · {counts.get(name, 0)} шт.",
+                                       f"pa:f:{shipment}:{category_token(name)}:0") for name in menu]
+            text = "<b>📝 Какие модели в пути?</b>\n\nВыберите модель, затем вкус и количество в поставке."
+            if not buttons:
+                text += "\n\nСначала добавьте модель через /change."
+            route = f"pa:models:{shipment}"
+        else:
+            models = {lot["model_key"]: preorder_model_name(lot) for lot in lots}
+            buttons = [preorder_button(name[:56], f"po:f:{shipment}:{key}:0") for key, name in models.items()]
+            text = tr(chat_id, "<b>📦 Предзаказ</b>\n\nВыберите модель в пути, чтобы посмотреть вкусы и забронировать.",
+                      "<b>📦 Preorder</b>\n\nChoose an incoming model to see its flavors and reserve.")
+            if not buttons:
+                text = tr(chat_id, "<b>📦 Предзаказ</b>\n\nСейчас нет товаров в пути.",
+                          "<b>📦 Preorder</b>\n\nThere are no incoming items at the moment.")
+            route = f"po:models:{shipment}"
+    preorder_page(kb, buttons, page, route)
+    kb.row(preorder_list_button(chat_id, admin))
+    if admin:
+        kb.row(preorder_button("⬅️ В /change", "pa:exit"))
+    else:
+        kb.row(preorder_button(tr(chat_id, "⬅️ Главное меню", "⬅️ Main menu"), "go_back_to_categories"))
+    render_inline_screen(chat_id, text, kb, call, allow_media_edit=False)
+
+
+def preorder_flavors_screen(chat_id, admin, shipment, token, page=0, call=None):
+    kb = types.InlineKeyboardMarkup()
+    with menu_lock, preorder_db() as db:
+        require_open_shipment(db, shipment)
+        if admin:
+            category = resolve_category(token)
+            if category is None:
+                raise PreorderError("Модель удалена из каталога.", "The model was removed from the catalog.")
+            model_key = preorder_model_key(db, shipment, category)
+            lots = {row["flavor_key"]: row for row in db.execute(
+                "SELECT * FROM preorder_inventory WHERE shipment_id=? AND model_key=?", (shipment, model_key))}
+            buttons = []
+            for item in menu[category].get("flavors", []):
+                name = item["flavor"]
+                row = lots.get(name.strip().casefold())
+                count = row["incoming"] if row else 0
+                buttons.append(preorder_button(f"{name[:43]} · {count} шт.",
+                               f"pa:edit:{shipment}:{product_token(category, name)}:{page}"))
+            text = (f"<b>{html.escape(category)}</b>\n\nВыберите вкус и укажите, сколько штук в пути. "
+                    "Ноль убирает вкус из предзаказа.")
+            if not buttons:
+                text += "\n\nДобавьте вкусы через 📋 Full Flavor List."
+            prefix = "pa"
+        else:
+            rows = db.execute("SELECT * FROM preorder_inventory WHERE shipment_id=? AND model_key=? "
+                              "AND incoming>0 ORDER BY id", (shipment, token)).fetchall()
+            if not rows:
+                raise PreorderError("У этой модели больше нет вкусов в пути.", "This model has no incoming flavors.")
+            category = preorder_model_name(rows[0])
+            buttons = []
+            for lot in rows:
+                free = lot["incoming"] - lot["held"]
+                unit = tr(chat_id, "шт.", "pcs")
+                label = f"{lot['flavor'][:45]} · {free} {unit}"
+                buttons.append(preorder_button(label, f"po:pick:{lot['id']}"))
+            text = tr(chat_id, f"<b>{html.escape(category)}</b>\n\nВыберите вкус. Рядом указано, сколько штук свободно.",
+                      f"<b>{html.escape(category)}</b>\n\nChoose a flavor. Each button shows the available quantity.")
+            prefix = "po"
+    preorder_page(kb, buttons, page, f"{prefix}:f:{shipment}:{token}")
+    kb.row(preorder_button(tr(chat_id, "⬅️ К моделям", "⬅️ Models"), f"{prefix}:home"))
+    render_inline_screen(chat_id, text, kb, call, allow_media_edit=False)
+
+
+def preorder_edit_prompt(chat_id, shipment, token, page, call):
+    with menu_lock, preorder_db() as db:
+        require_open_shipment(db, shipment)
+        product = resolve_product(token)
+        if not product:
+            raise PreorderError("Вкус удалён из каталога.", "Flavor was removed.")
+        category, item = product
+        name = item["flavor"]
+        lot = db.execute("SELECT incoming, held FROM preorder_inventory "
+                         "WHERE shipment_id=? AND model_key=? AND flavor_key=?",
+                         (shipment, preorder_model_key(db, shipment, category), name.strip().casefold())).fetchone()
+    incoming, held = (lot["incoming"], lot["held"]) if lot else (0, 0)
+    user_data[chat_id].update(edit_phase="preorder_quantity",
+                              preorder_edit=(shipment, token, category_token(category), page))
+    kb = types.InlineKeyboardMarkup()
+    kb.row(preorder_button("⬅️ К вкусам", f"pa:f:{shipment}:{category_token(category)}:{page}"))
+    render_inline_screen(chat_id, f"<b>{html.escape(category)} · {html.escape(name)}</b>\n\n"
+                         f"В пути: {incoming} шт.\nЗабронировано: {held} шт.\n\n"
+                         "Отправьте общее количество этого вкуса в поставке.", kb, call, allow_media_edit=False)
+
+
+def preorder_quantity_input(message, data):
+    chat_id = message.chat.id
+    if not is_owner(message.from_user.id) or message.chat.type != "private":
+        return
+    target = data.get("preorder_edit")
+    if not target:
+        return
+    try:
+        quantity = int((message.text or "").strip())
+        if not 0 <= quantity <= 2**63 - 1:
+            raise ValueError
+    except ValueError:
+        bot.send_message(chat_id, "Введите целое количество от нуля.")
+        return
+    shipment, token, category_id, page = target
+    try:
+        set_preorder_quantity(shipment, token, quantity)
+    except PreorderError as exc:
+        bot.send_message(chat_id, exc.ru)
+        return
+    except (OSError, sqlite3.Error):
+        bot.send_message(chat_id, "Не удалось записать количество. Отправьте его ещё раз.")
+        return
+    bot.send_message(chat_id, f"✅ Сохранено в поставке: {quantity} шт.")
+    if data.get("preorder_edit") == target:
+        data.pop("preorder_edit", None)
+        data["edit_phase"] = "choose_action"
+        try:
+            preorder_flavors_screen(chat_id, True, shipment, category_id, page)
+        except PreorderError:
+            preorder_models_screen(chat_id, True)
+
+
+def preorder_quantity_screen(chat_id, lot_id, quantity, request_key, call):
+    with menu_lock, preorder_db() as db:
+        lot = available_preorder_lot(db, lot_id)
+        model = html.escape(preorder_model_name(lot))
+    free = lot["incoming"] - lot["held"]
+    price = json.loads(lot["model_json"]).get("price", 0)
+    kb = types.InlineKeyboardMarkup()
+    title = f"<b>{model} · {html.escape(lot['flavor'])}</b>"
+    if free:
+        quantity = min(max(quantity, 1), free)
+        text = tr(chat_id,
+                  f"{title}\n\nСвободно: {free} шт.\nЦена за штуку: {format_money(price)}₺\n"
+                  f"Количество: <b>{quantity} шт.</b>\nСумма: <b>{format_money(price * quantity)}₺</b>",
+                  f"{title}\n\nAvailable: {free} pcs\nUnit price: {format_money(price)}₺\n"
+                  f"Quantity: <b>{quantity}</b>\nTotal: <b>{format_money(price * quantity)}₺</b>")
+        adjust = []
+        if quantity > 1:
+            adjust.append(preorder_button("−1", f"po:q:{lot_id}:{quantity - 1}:{request_key}"))
+        if quantity < free:
+            adjust.append(preorder_button("+1", f"po:q:{lot_id}:{quantity + 1}:{request_key}"))
+        if adjust:
+            kb.row(*adjust)
+        tag = _stable_token(str(price))[:8]
+        kb.row(preorder_button(tr(chat_id, "✅ Забронировать", "✅ Reserve"),
+                               f"po:book:{lot_id}:{quantity}:{request_key}:{tag}"))
+    else:
+        text = title + "\n\n" + tr(chat_id, "Этот вкус уже полностью забронирован.",
+                                    "All units of this flavor are already reserved.")
+    kb.row(preorder_button(tr(chat_id, "⬅️ К вкусам", "⬅️ Flavors"),
+                           f"po:f:{lot['shipment_id']}:{lot['model_key']}:0"))
+    render_inline_screen(chat_id, text, kb, call, allow_media_edit=False)
+
+
+PREORDER_STATUSES = {
+    "reserved": ("В пути", "In transit"),
+    "ready": ("Поставка прибыла", "Arrived"),
+    "collected": ("Выдана", "Collected"),
+    "cancelled": ("Отменена", "Cancelled"),
+}
+
+
+def preorder_reservations_screen(chat_id, admin, page, call):
+    route = "pa" if admin else "po"
+    kb = types.InlineKeyboardMarkup()
+    with preorder_db() as db:
+        query = """SELECT r.id, r.quantity, r.status, l.flavor FROM preorder_reservations r
+                   JOIN preorder_lots l ON r.lot_id=l.id WHERE r.status IN ('reserved','ready')"""
+        params = () if admin else (chat_id,)
+        if not admin:
+            query += " AND r.chat_id=?"
+        rows = db.execute(query + " ORDER BY r.id DESC", params).fetchall()
+    buttons = []
+    for row in rows:
+        status = tr(chat_id, *PREORDER_STATUSES[row["status"]])
+        buttons.append(preorder_button(f"#{row['id']} · {row['flavor'][:32]} × {row['quantity']} · {status}",
+                                       f"{route}:r:{row['id']}"))
+    text = "📋 Брони покупателей" if admin else tr(chat_id, "📋 Мои брони", "📋 My reservations")
+    if not rows:
+        text += "\n\n" + tr(chat_id, "Активных броней пока нет.", "There are no active reservations.")
+    preorder_page(kb, buttons, page, route + ":list")
+    kb.row(preorder_button(tr(chat_id, "⬅️ Предзаказ", "⬅️ Preorder"), route + ":home"))
+    render_inline_screen(chat_id, text, kb, call, allow_media_edit=False)
+
+
+def preorder_card(chat_id, row, admin):
+    status = tr(chat_id, *PREORDER_STATUSES[row["status"]])
+    title = tr(chat_id, "Бронь", "Reservation")
+    with menu_lock:
+        model = html.escape(preorder_model_name(row))
+    amount = format_money(row["quantity"] * row["unit_price"])
+    text = (f"<b>{title} №{row['id']}</b> · {status}\n\n{model}\n"
+            f"{html.escape(row['flavor'])} × {row['quantity']}\n"
+            + tr(chat_id, f"Сумма: {amount}₺", f"Total: {amount}₺"))
+    if admin:
+        name = " ".join(x for x in (row["first_name"], row["last_name"]) if x) or str(row["chat_id"])
+        text += f'\n\nПокупатель: <a href="tg://user?id={row["chat_id"]}">{html.escape(name)}</a>'
+        if row["username"]:
+            text += " @" + html.escape(row["username"])
+        if row["last_contact"]:
+            text += "\nКонтакт: " + html.escape(row["last_contact"][:250])
+    return text
+
+
+def preorder_card_screen(chat_id, admin, reservation_id, call, confirm=None):
+    with preorder_db() as db:
+        row = preorder_reservation(db, reservation_id, chat_id, admin)
+    route = "pa" if admin else "po"
+    kb = types.InlineKeyboardMarkup()
+    text = preorder_card(chat_id, row, admin)
+    if confirm and row["status"] in ("reserved", "ready"):
+        if confirm == "cancel":
+            text += "\n\n" + tr(chat_id, "Отменить эту бронь?", "Cancel this reservation?")
+            label = tr(chat_id, "Да, отменить бронь", "Yes, cancel reservation")
+        else:
+            text += "\n\nТовар передан покупателю?"
+            label = "✅ Да, товар выдан"
+        kb.row(preorder_button(label, f"{route}:{confirm}:{reservation_id}"))
+        kb.row(preorder_button(tr(chat_id, "⬅️ Назад", "⬅️ Back"), f"{route}:r:{reservation_id}"))
+    else:
+        if admin and row["status"] == "ready":
+            kb.row(preorder_button("✅ Отметить выданной", f"pa:askgive:{reservation_id}"))
+        if row["status"] in ("reserved", "ready"):
+            kb.row(preorder_button(tr(chat_id, "Отменить бронь", "Cancel reservation"),
+                                   f"{route}:askcancel:{reservation_id}"))
+        kb.row(preorder_list_button(chat_id, admin))
+        kb.row(preorder_button(tr(chat_id, "⬅️ Предзаказ", "⬅️ Preorder"), route + ":home"))
+    render_inline_screen(chat_id, text, kb, call, allow_media_edit=False)
+
+
+def preorder_receipt_screen(chat_id, call=None):
+    kb = types.InlineKeyboardMarkup()
+    with preorder_db() as db:
+        shipment = open_shipment(db)
+        total, held = db.execute("SELECT COALESCE(SUM(incoming),0), COALESCE(SUM(held),0) "
+                                 "FROM preorder_inventory WHERE shipment_id=?", (shipment,)).fetchone()
+    if total:
+        text = (f"<b>📦 Принять поставку?</b>\n\nВсего: {total} шт.\n"
+                f"По броням: {held} шт.\nВ свободную продажу: {total - held} шт.")
+        kb.row(preorder_button("✅ Принять поставку", f"pa:receive:{shipment}"))
+    else:
+        text = "В поставке пока нет товаров. Выберите модели и добавьте вкусы."
+    kb.row(preorder_button("📝 К моделям в пути", "pa:home"))
+    kb.row(preorder_button("⬅️ В /change", "pa:exit"))
+    render_inline_screen(chat_id, text, kb, call, allow_media_edit=False)
+
+
+def preorder_notice(chat_id, text, button):
+    kb = types.InlineKeyboardMarkup()
+    kb.row(button)
+    try:
+        bot.send_message(chat_id, text, reply_markup=kb)
+    except Exception as exc:
+        print(f"Preorder notification to {chat_id} failed: {exc}", flush=True)
+
+
+def finish_preorder_receipt(chat_id, shipment, call):
+    total, held, customers = receive_preorder_shipment(shipment)
+    synced = sync_preorder_stock()
+    kb = types.InlineKeyboardMarkup()
+    kb.row(preorder_list_button(chat_id, True))
+    kb.row(preorder_button("⬅️ В /change", "pa:exit"))
+    text = (f"✅ Поставка принята: {total} шт.\nПо броням: {held} шт.\n"
+            f"Для свободной продажи: {total - held} шт.")
+    if not synced:
+        text += "\nОбновление каталога ожидает повторной записи."
+    render_inline_screen(chat_id, text, kb, call, allow_media_edit=False)
+    for customer in customers:
+        preorder_notice(customer, tr(customer, "📦 Поставка по вашей брони прибыла.",
+                                     "📦 Your reserved shipment has arrived."), preorder_list_button(customer))
+
+
+def sync_preorder_stock():
+    try:
+        apply_preorder_stock()
+        return True
+    except (OSError, sqlite3.Error) as exc:
+        print(f"Preorder stock update pending: {exc}", flush=True)
+        return False
+
+
+def preorder_booking_action(chat_id, parts, call):
+    lot_id, quantity, request_key, price_tag = int(parts[2]), int(parts[3]), parts[4], parts[5]
+    if not re.fullmatch(r"[a-f0-9]{12}", request_key):
+        raise ValueError("invalid reservation key")
+    reservation_id, created = create_preorder(chat_id, lot_id, quantity, request_key, price_tag)
+    if created:
+        with preorder_db() as db:
+            row = preorder_reservation(db, reservation_id, ADMIN_ID, True)
+        preorder_notice(ADMIN_ID, "🔔 Новая бронь\n\n" + preorder_card(ADMIN_ID, row, True),
+                        preorder_button("Открыть бронь", f"pa:r:{reservation_id}"))
+    preorder_card_screen(chat_id, False, reservation_id, call)
+
+
+def preorder_status_action(chat_id, admin, reservation_id, action, call):
+    status = "collected" if action == "give" else "cancelled"
+    row = update_preorder_reservation(reservation_id, chat_id, admin, status)
+    if status == "cancelled" and row["status"] == "ready":
+        sync_preorder_stock()
+    if admin:
+        recipient, route = row["chat_id"], "po"
+    else:
+        recipient, route = ADMIN_ID, "pa"
+    status_text = tr(recipient, *PREORDER_STATUSES[status])
+    preorder_notice(recipient, tr(recipient, f"Бронь №{reservation_id} · {status_text}",
+                                  f"Reservation #{reservation_id} · {status_text}"),
+                    preorder_button(tr(recipient, "Открыть бронь", "View reservation"), f"{route}:r:{reservation_id}"))
+    preorder_card_screen(chat_id, admin, reservation_id, call)
+
+
+@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith(("po:", "pa:")))
+def handle_preorder_callback(call):
+    chat_id = call.from_user.id
+    parts = call.data.split(":")
+    admin = parts[0] == "pa"
+    if admin and reject_stock_admin_callback(call):
+        return
+    if call.message.chat.type != "private" or call.message.chat.id != chat_id:
+        return bot.answer_callback_query(call.id, "Open the bot in private chat.", show_alert=True)
+    init_user(chat_id)
+    bot.answer_callback_query(call.id)
+    action = parts[1]
+    try:
+        if admin:
+            user_data[chat_id].pop("preorder_edit", None)
+            user_data[chat_id]["edit_phase"] = "choose_action"
+        if action == "home":
+            preorder_models_screen(chat_id, admin, call=call)
+        elif action == "models":
+            preorder_models_screen(chat_id, admin, int(parts[3]), call, expected=int(parts[2]))
+        elif action == "f":
+            preorder_flavors_screen(chat_id, admin, int(parts[2]), parts[3], int(parts[4]), call)
+        elif admin and action == "edit":
+            preorder_edit_prompt(chat_id, int(parts[2]), parts[3], int(parts[4]), call)
+        elif admin and action == "exit":
+            disable_inline_keyboard(call)
+            bot.send_message(chat_id, "Меню /change", reply_markup=edit_action_keyboard())
+        elif admin and action == "receive":
+            finish_preorder_receipt(chat_id, int(parts[2]), call)
+        elif not admin and action == "pick":
+            preorder_quantity_screen(chat_id, int(parts[2]), 1, uuid.uuid4().hex[:12], call)
+        elif not admin and action == "q":
+            preorder_quantity_screen(chat_id, int(parts[2]), int(parts[3]), parts[4], call)
+        elif not admin and action == "book":
+            preorder_booking_action(chat_id, parts, call)
+        elif action == "list":
+            preorder_reservations_screen(chat_id, admin, int(parts[2]), call)
+        elif action == "r":
+            preorder_card_screen(chat_id, admin, int(parts[2]), call)
+        elif action == "askcancel" or (admin and action == "askgive"):
+            preorder_card_screen(chat_id, admin, int(parts[2]), call, confirm=action[3:])
+        elif action == "cancel" or (admin and action == "give"):
+            preorder_status_action(chat_id, admin, int(parts[2]), action, call)
+        else:
+            raise ValueError("unknown preorder action")
+    except (PreorderError, ValueError, IndexError) as exc:
+        text = (tr(chat_id, exc.ru, exc.en) if isinstance(exc, PreorderError)
+                else tr(chat_id, "Кнопка устарела.", "This button has expired."))
+        kb = types.InlineKeyboardMarkup()
+        kb.row(preorder_button(tr(chat_id, "⬅️ Предзаказ", "⬅️ Preorder"), parts[0] + ":home"))
+        render_inline_screen(chat_id, text, kb, call, allow_media_edit=False)
+
 
 # ------------------------------------------------------------------------
 #   14. Хендлер /start – регистрация, реферальная система, выбор языка
@@ -6519,10 +7191,10 @@ def finalize_order(call):
     stock_changes = []
     conn_local = None
 
-    try:
-        # Один заказ целиком проходит под блокировкой: два одновременных клика
-        # не смогут продать один и тот же остаток.
-        with menu_lock:
+    with menu_lock:
+        try:
+            # Один заказ целиком проходит под блокировкой: два одновременных клика
+            # не смогут продать один и тот же остаток.
             selected_stock_items = []
             for (cat0, flavor0), qty_needed in needed.items():
                 item_obj = next(
@@ -6672,69 +7344,66 @@ def finalize_order(call):
             cursor_local.close()
             conn_local.close()
             conn_local = None
-    except PromoCodeError as exc:
-        if conn_local is not None:
-            conn_local.rollback()
-            conn_local.close()
-        with menu_lock:
+        except PromoCodeError as exc:
+            if conn_local is not None:
+                conn_local.rollback()
+                conn_local.close()
             for item_obj, old_stock in stock_changes:
                 item_obj["stock"] = old_stock
             if stock_changes:
                 save_menu_safely()
-        data["order_processing"] = False
-        points_to_restore = int(
-            data.get("points_before_promo", data.get("pending_points_spent", 0)) or 0
-        )
-        clear_promo_state(data)
-        data["pending_points_spent"] = min(points_to_restore, int(total_try))
-        data["pending_discount"] = data["pending_points_spent"]
-        message_text = tr(
-            chat_id,
-            "Промокод больше недоступен. Он не применён — проверьте сумму заказа.",
-            "The promo code is no longer available. It was removed — please check your order total.",
-        )
-        if str(exc) == "promo_already_used":
+            data["order_processing"] = False
+            points_to_restore = int(
+                data.get("points_before_promo", data.get("pending_points_spent", 0)) or 0
+            )
+            clear_promo_state(data)
+            data["pending_points_spent"] = min(points_to_restore, int(total_try))
+            data["pending_discount"] = data["pending_points_spent"]
             message_text = tr(
                 chat_id,
-                "Вы уже использовали этот промокод. Он не применён к заказу.",
-                "You have already used this promo code. It was removed from the order.",
+                "Промокод больше недоступен. Он не применён — проверьте сумму заказа.",
+                "The promo code is no longer available. It was removed — please check your order total.",
             )
-        elif str(exc) == "promo_expired":
-            message_text = tr(
-                chat_id,
-                "Срок действия промокода закончился. Он не применён к заказу.",
-                "The promo code has expired. It was removed from the order.",
-            )
-        bot.send_message(chat_id, message_text)
-        show_order_review(chat_id)
-        return
-    except ValueError:
-        if conn_local is not None:
-            conn_local.rollback()
-            conn_local.close()
-        with menu_lock:
+            if str(exc) == "promo_already_used":
+                message_text = tr(
+                    chat_id,
+                    "Вы уже использовали этот промокод. Он не применён к заказу.",
+                    "You have already used this promo code. It was removed from the order.",
+                )
+            elif str(exc) == "promo_expired":
+                message_text = tr(
+                    chat_id,
+                    "Срок действия промокода закончился. Он не применён к заказу.",
+                    "The promo code has expired. It was removed from the order.",
+                )
+            bot.send_message(chat_id, message_text)
+            show_order_review(chat_id)
+            return
+        except ValueError:
+            if conn_local is not None:
+                conn_local.rollback()
+                conn_local.close()
             for item_obj, old_stock in stock_changes:
                 item_obj["stock"] = old_stock
             if stock_changes:
                 save_menu_safely()
-        data["order_processing"] = False
-        data["pending_discount"] = 0
-        data["pending_points_spent"] = 0
-        bot.send_message(
-            chat_id,
-            tr(
+            data["order_processing"] = False
+            data["pending_discount"] = 0
+            data["pending_points_spent"] = 0
+            bot.send_message(
                 chat_id,
-                "Баланс баллов изменился. Баллы не списаны — проверьте корзину ещё раз.",
-                "Your points balance changed. No points were spent — please review the cart again.",
-            ),
-        )
-        send_cart(chat_id)
-        return
-    except Exception as exc:
-        if conn_local is not None:
-            conn_local.rollback()
-            conn_local.close()
-        with menu_lock:
+                tr(
+                    chat_id,
+                    "Баланс баллов изменился. Баллы не списаны — проверьте корзину ещё раз.",
+                    "Your points balance changed. No points were spent — please review the cart again.",
+                ),
+            )
+            send_cart(chat_id)
+            return
+        except Exception as exc:
+            if conn_local is not None:
+                conn_local.rollback()
+                conn_local.close()
             for item_obj, old_stock in stock_changes:
                 item_obj["stock"] = old_stock
             if stock_changes:
@@ -6742,18 +7411,18 @@ def finalize_order(call):
                     save_menu_safely()
                 except Exception as restore_exc:
                     print(f"Failed to restore menu after order error: {restore_exc}")
-        data["order_processing"] = False
-        print(f"Order confirmation failed for {chat_id}: {exc}")
-        bot.send_message(
-            chat_id,
-            tr(
+            data["order_processing"] = False
+            print(f"Order confirmation failed for {chat_id}: {exc}")
+            bot.send_message(
                 chat_id,
-                "Не удалось оформить заказ. Корзина и баллы сохранены — попробуйте ещё раз.",
-                "The order could not be completed. Your cart and points are unchanged — please try again.",
-            ),
-            reply_markup=back_to_main_keyboard(chat_id),
-        )
-        return
+                tr(
+                    chat_id,
+                    "Не удалось оформить заказ. Корзина и баллы сохранены — попробуйте ещё раз.",
+                    "The order could not be completed. Your cart and points are unchanged — please try again.",
+                ),
+                reply_markup=back_to_main_keyboard(chat_id),
+            )
+            return
 
     # Заказ уже записан. Сразу очищаем корзину, чтобы повторное нажатие на
     # старую кнопку подтверждения не создало дубликат, даже если одно из
@@ -9878,7 +10547,10 @@ def universal_handler(message):
 
         phase = data['edit_phase']
 
-        # 1) Главное меню редактирования (всё на английском)
+        if phase == 'preorder_quantity':
+            return preorder_quantity_input(message, data)
+
+        # 1) Главное меню редактирования
         if phase == 'choose_action':
             # Cancel
             # ИСПРАВЛЁННЫЙ ВАРИАНТ
@@ -9946,6 +10618,15 @@ def universal_handler(message):
                 kb.add("⬅️ Back", "❌ Cancel")
                 bot.send_message(chat_id, "Select category to fix price for:", reply_markup=kb)
                 user_data[chat_id] = data
+                return
+
+            if text in (PREORDER_EDIT, PREORDER_RECEIVE):
+                if message.chat.type != "private":
+                    return
+                if text == PREORDER_EDIT:
+                    preorder_models_screen(chat_id, True)
+                else:
+                    preorder_receipt_screen(chat_id)
                 return
 
             if text == "📋 Full Flavor List":
@@ -10441,8 +11122,9 @@ def universal_handler(message):
             cat0 = data.get('edit_cat')
             if cat0 and new_url:
                 if isinstance(menu.get(cat0), dict):
-                    menu[cat0]['photo_url'] = new_url
-                    save_menu_safely()
+                    with menu_lock:
+                        menu[cat0]['photo_url'] = new_url
+                        save_menu_safely()
                     bot.send_message(chat_id, f"Picture for category '{cat0}' updated.",
                                      reply_markup=edit_action_keyboard())
                 else:
@@ -10479,8 +11161,9 @@ def universal_handler(message):
                 return
 
             if text in menu:
-                del menu[text]
-                save_menu_safely()
+                with menu_lock:
+                    del menu[text]
+                    save_menu_safely()
                 data['edit_phase'] = 'choose_action'
                 bot.send_message(chat_id, f"Category '{text}' removed.", reply_markup=edit_action_keyboard())
                 user_data[chat_id] = data
@@ -10541,8 +11224,9 @@ def universal_handler(message):
                 bot.send_message(chat_id, "Invalid or already existing name. Try again:")
                 return
             # Переименование
-            menu[new_name] = menu.pop(old_name)
-            save_menu_safely()
+            with menu_lock:
+                menu[new_name] = menu.pop(old_name)
+                save_menu_safely()
             bot.send_message(chat_id, f"Category “{old_name}” renamed to “{new_name}”.",
                              reply_markup=edit_action_keyboard())
             data['edit_phase'] = 'choose_action'
@@ -10614,8 +11298,9 @@ def universal_handler(message):
                 bot.send_message(chat_id, "Invalid price format. Enter a number, e.g. 1500:", reply_markup=kb)
                 return
 
-            menu[cat0]["price"] = int(new_price)
-            save_menu_safely()
+            with menu_lock:
+                menu[cat0]["price"] = int(new_price)
+                save_menu_safely()
 
             bot.send_message(chat_id, f"Price for category '{cat0}' set to {int(new_price)}₺.",
                              reply_markup=edit_action_keyboard())
@@ -10681,9 +11366,9 @@ def universal_handler(message):
                 )
                 return
 
-            category_snapshot = json.loads(json.dumps(menu[category], ensure_ascii=False))
-            try:
-                with menu_lock:
+            with menu_lock:
+                category_snapshot = json.loads(json.dumps(menu[category], ensure_ascii=False))
+                try:
                     for item, description_ru, description_en, sweet, cooling, sour in updates:
                         item["description_ru"] = description_ru
                         item["description_en"] = description_en
@@ -10692,8 +11377,7 @@ def universal_handler(message):
                         item["taste_sourness"] = sour
                         item["taste_info_ready"] = True
                     save_menu_safely()
-            except Exception as exc:
-                with menu_lock:
+                except Exception as exc:
                     menu[category] = category_snapshot
                     try:
                         save_menu_safely()
@@ -10702,15 +11386,15 @@ def universal_handler(message):
                             f"Flavor information restore failed for {category}: {restore_exc}",
                             flush=True,
                         )
-                print(f"Flavor information save failed for {category}: {exc}", flush=True)
-                kb = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
-                kb.add("⬅️ Back", "❌ Cancel")
-                bot.send_message(
-                    chat_id,
-                    "Could not save flavor information. Please send the template again.",
-                    reply_markup=kb,
-                )
-                return
+                    print(f"Flavor information save failed for {category}: {exc}", flush=True)
+                    kb = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+                    kb.add("⬅️ Back", "❌ Cancel")
+                    bot.send_message(
+                        chat_id,
+                        "Could not save flavor information. Please send the template again.",
+                        reply_markup=kb,
+                    )
+                    return
 
             data['edit_phase'] = 'choose_action'
             data.pop('edit_cat', None)
@@ -10772,9 +11456,9 @@ def universal_handler(message):
                 )
                 return
 
-            category_snapshot = json.loads(json.dumps(menu[category], ensure_ascii=False))
-            try:
-                with menu_lock:
+            with menu_lock:
+                category_snapshot = json.loads(json.dumps(menu[category], ensure_ascii=False))
+                try:
                     existing_items = {
                         str(item.get("flavor", "")).strip().casefold(): item
                         for item in menu[category].get("flavors", [])
@@ -10803,8 +11487,7 @@ def universal_handler(message):
                     preserved_count = len(previous_keys & new_keys)
                     new_count = len(new_keys - previous_keys)
                     removed_count = len(previous_keys - new_keys)
-            except Exception as exc:
-                with menu_lock:
+                except Exception as exc:
                     menu[category] = category_snapshot
                     try:
                         save_menu_safely()
@@ -10813,15 +11496,15 @@ def universal_handler(message):
                             f"Full flavor list restore failed for {category}: {restore_exc}",
                             flush=True,
                         )
-                print(f"Full flavor list save failed for {category}: {exc}", flush=True)
-                kb = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
-                kb.add("⬅️ Back", "❌ Cancel")
-                bot.send_message(
-                    chat_id,
-                    "Could not save the full flavor list. Please send it again.",
-                    reply_markup=kb,
-                )
-                return
+                    print(f"Full flavor list save failed for {category}: {exc}", flush=True)
+                    kb = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
+                    kb.add("⬅️ Back", "❌ Cancel")
+                    bot.send_message(
+                        chat_id,
+                        "Could not save the full flavor list. Please send it again.",
+                        reply_markup=kb,
+                    )
+                    return
 
             data['edit_phase'] = 'choose_action'
             data.pop('edit_cat', None)
@@ -11291,147 +11974,148 @@ def handle_cancel_order(call):
     conn = None
     menu_snapshot = None
     stock_warnings = []
-    try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute("BEGIN IMMEDIATE")
-        cursor.execute(
-            "SELECT chat_id, items_json, points_spent, points_earned, "
-            "order_customer_message_id, order_group_message_id "
-            "FROM orders WHERE order_id = ?",
-            (order_id,),
-        )
-        row = cursor.fetchone()
-        if not row:
-            conn.rollback()
-            return bot.answer_callback_query(
-                call.id,
-                "Заказ уже отменён или не найден",
-                show_alert=True,
-            )
-
-        user_chat_id, items_json, pts_spent, pts_earned, customer_message_id, group_message_id = row
-        group_message_id = int(group_message_id or call.message.message_id)
-        items = json.loads(items_json or "[]")
-        if not isinstance(items, list):
-            raise ValueError("items_json is not a list")
-
-        cursor.execute(
-            "SELECT promo_id FROM promo_redemptions WHERE order_id = ?",
-            (order_id,),
-        )
-        promo_redemption = cursor.fetchone()
-        promo_restored = False
-        pts_spent = int(pts_spent or 0)
-        pts_earned = int(pts_earned or 0)
-
-        # Снимок позволяет вернуть каталог в исходное состояние при любой ошибке.
-        menu_snapshot = json.loads(json.dumps(menu, ensure_ascii=False))
-        for item in items:
-            if not isinstance(item, dict):
-                stock_warnings.append("некорректная позиция")
-                continue
-            category = item.get("category")
-            flavor = item.get("flavor")
-            category_data = menu.get(category)
-            if not category_data or not isinstance(category_data.get("flavors"), list):
-                stock_warnings.append(f"категория {category!r} не найдена")
-                continue
-            if not flavor:
-                stock_warnings.append(f"в позиции {category!r} нет вкуса")
-                continue
-            try:
-                quantity = max(int(item.get("quantity", item.get("qty", 1)) or 1), 1)
-            except (TypeError, ValueError):
-                quantity = 1
-
-            found_item = next(
-                (
-                    menu_item
-                    for menu_item in category_data["flavors"]
-                    if menu_item.get("flavor") == flavor
-                ),
-                None,
-            )
-            if found_item is not None:
-                found_item["stock"] = int(found_item.get("stock", 0) or 0) + quantity
-            else:
-                restored_item = blank_flavor_item(str(flavor))
-                restored_item["stock"] = quantity
-                restored_item["emoji"] = item.get("emoji", "")
-                category_data["flavors"].append(restored_item)
-
-        save_menu_safely()
-
-        if pts_spent:
+    with menu_lock:
+        try:
+            conn = get_db_connection()
+            cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
             cursor.execute(
-                "UPDATE users SET points = points + ? WHERE chat_id = ?",
-                (pts_spent, user_chat_id),
-            )
-        if pts_earned:
-            cursor.execute(
-                "UPDATE users SET points = points - ? WHERE chat_id = ?",
-                (pts_earned, user_chat_id),
-            )
-
-        if promo_redemption:
-            promo_id = int(promo_redemption[0])
-            cursor.execute(
-                "DELETE FROM promo_redemptions WHERE order_id = ?",
+                "SELECT chat_id, items_json, points_spent, points_earned, "
+                "order_customer_message_id, order_group_message_id "
+                "FROM orders WHERE order_id = ?",
                 (order_id,),
             )
-            cursor.execute(
-                "UPDATE promo_codes "
-                "SET used_count = CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END, "
-                "active = CASE "
-                "WHEN expires_at IS NOT NULL AND expires_at <= ? THEN 0 "
-                "WHEN (CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END) >= usage_limit THEN 0 "
-                "ELSE 1 END "
-                "WHERE promo_id = ?",
-                (utc_now_iso(), promo_id),
-            )
-            promo_restored = cursor.rowcount == 1
-
-        delivery_queue_cancelled_order_card(
-            cursor, order_id, group_message_id,
-            getattr(call.message, 'date', None) if group_message_id == call.message.message_id else None,
-        )
-        cursor.execute("DELETE FROM orders WHERE order_id = ?", (order_id,))
-        if cursor.rowcount != 1:
-            raise RuntimeError("order deletion did not affect exactly one row")
-        conn.commit()
-    except Exception as exc:
-        if conn is not None:
-            try:
+            row = cursor.fetchone()
+            if not row:
                 conn.rollback()
+                return bot.answer_callback_query(
+                    call.id,
+                    "Заказ уже отменён или не найден",
+                    show_alert=True,
+                )
+
+            user_chat_id, items_json, pts_spent, pts_earned, customer_message_id, group_message_id = row
+            group_message_id = int(group_message_id or call.message.message_id)
+            items = json.loads(items_json or "[]")
+            if not isinstance(items, list):
+                raise ValueError("items_json is not a list")
+
+            cursor.execute(
+                "SELECT promo_id FROM promo_redemptions WHERE order_id = ?",
+                (order_id,),
+            )
+            promo_redemption = cursor.fetchone()
+            promo_restored = False
+            pts_spent = int(pts_spent or 0)
+            pts_earned = int(pts_earned or 0)
+
+            # Снимок позволяет вернуть каталог в исходное состояние при любой ошибке.
+            menu_snapshot = json.loads(json.dumps(menu, ensure_ascii=False))
+            for item in items:
+                if not isinstance(item, dict):
+                    stock_warnings.append("некорректная позиция")
+                    continue
+                category = item.get("category")
+                flavor = item.get("flavor")
+                category_data = menu.get(category)
+                if not category_data or not isinstance(category_data.get("flavors"), list):
+                    stock_warnings.append(f"категория {category!r} не найдена")
+                    continue
+                if not flavor:
+                    stock_warnings.append(f"в позиции {category!r} нет вкуса")
+                    continue
+                try:
+                    quantity = max(int(item.get("quantity", item.get("qty", 1)) or 1), 1)
+                except (TypeError, ValueError):
+                    quantity = 1
+
+                found_item = next(
+                    (
+                        menu_item
+                        for menu_item in category_data["flavors"]
+                        if menu_item.get("flavor") == flavor
+                    ),
+                    None,
+                )
+                if found_item is not None:
+                    found_item["stock"] = int(found_item.get("stock", 0) or 0) + quantity
+                else:
+                    restored_item = blank_flavor_item(str(flavor))
+                    restored_item["stock"] = quantity
+                    restored_item["emoji"] = item.get("emoji", "")
+                    category_data["flavors"].append(restored_item)
+
+            save_menu_safely()
+
+            if pts_spent:
+                cursor.execute(
+                    "UPDATE users SET points = points + ? WHERE chat_id = ?",
+                    (pts_spent, user_chat_id),
+                )
+            if pts_earned:
+                cursor.execute(
+                    "UPDATE users SET points = points - ? WHERE chat_id = ?",
+                    (pts_earned, user_chat_id),
+                )
+
+            if promo_redemption:
+                promo_id = int(promo_redemption[0])
+                cursor.execute(
+                    "DELETE FROM promo_redemptions WHERE order_id = ?",
+                    (order_id,),
+                )
+                cursor.execute(
+                    "UPDATE promo_codes "
+                    "SET used_count = CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END, "
+                    "active = CASE "
+                    "WHEN expires_at IS NOT NULL AND expires_at <= ? THEN 0 "
+                    "WHEN (CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END) >= usage_limit THEN 0 "
+                    "ELSE 1 END "
+                    "WHERE promo_id = ?",
+                    (utc_now_iso(), promo_id),
+                )
+                promo_restored = cursor.rowcount == 1
+
+            delivery_queue_cancelled_order_card(
+                cursor, order_id, group_message_id,
+                getattr(call.message, 'date', None) if group_message_id == call.message.message_id else None,
+            )
+            cursor.execute("DELETE FROM orders WHERE order_id = ?", (order_id,))
+            if cursor.rowcount != 1:
+                raise RuntimeError("order deletion did not affect exactly one row")
+            conn.commit()
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            if menu_snapshot is not None:
+                menu.clear()
+                menu.update(menu_snapshot)
+                try:
+                    save_menu_safely()
+                except Exception as restore_exc:
+                    print(
+                        f"Cancel order {order_id}: menu rollback failed: {restore_exc}",
+                        flush=True,
+                    )
+            print(
+                f"Cancel order {order_id} failed: {type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            try:
+                bot.answer_callback_query(
+                    call.id,
+                    "Не удалось отменить заказ. Ошибка записана в Railway Logs.",
+                    show_alert=True,
+                )
             except Exception:
                 pass
-        if menu_snapshot is not None:
-            menu.clear()
-            menu.update(menu_snapshot)
-            try:
-                save_menu_safely()
-            except Exception as restore_exc:
-                print(
-                    f"Cancel order {order_id}: menu rollback failed: {restore_exc}",
-                    flush=True,
-                )
-        print(
-            f"Cancel order {order_id} failed: {type(exc).__name__}: {exc}",
-            flush=True,
-        )
-        try:
-            bot.answer_callback_query(
-                call.id,
-                "Не удалось отменить заказ. Ошибка записана в Railway Logs.",
-                show_alert=True,
-            )
-        except Exception:
-            pass
-        return
-    finally:
-        if conn is not None:
-            conn.close()
+            return
+        finally:
+            if conn is not None:
+                conn.close()
 
     delivery_group_cleanup_tick(cancelled_order_id=order_id)
     if stock_warnings:
@@ -11869,6 +12553,7 @@ def handle_courier_on_way(call):
 #   36. Запуск бота
 # ------------------------------------------------------------------------
 if __name__ == "__main__":
+    apply_preorder_stock()
     delivery_recover_notifications()
     delivery_restore_destination_controls()
     # 1) Определяем московскую зону
@@ -11897,6 +12582,10 @@ if __name__ == "__main__":
     scheduler.add_job(
         delivery_admin_cards_tick, trigger="interval", seconds=5,
         id="delivery_admin_cards", max_instances=1, coalesce=True,
+    )
+    scheduler.add_job(
+        sync_preorder_stock, trigger="interval", seconds=30,
+        id="preorder_stock", max_instances=1, coalesce=True,
     )
     scheduler.start()
 
