@@ -71,7 +71,7 @@ PROOF_REQUIRED_DELIVERY_METHODS = {
     "rub", "dollar", "euro", "uah", "iban", "crypto",
 }
 
-BOT_VERSION = "2026.12.03-preorder-catalog-and-contacts-v54"
+BOT_VERSION = "2026.12.03-inline-flavor-cards-v55"
 GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
 # Search context for this Alanya delivery shop; the customer's original text is retained.
 DELIVERY_SEARCH_CONTEXT = os.getenv("DELIVERY_SEARCH_CONTEXT", "Alanya, Antalya, Türkiye").strip()
@@ -1170,7 +1170,7 @@ def track_private_callback_activity(call):
     if getattr(getattr(call, "message", None), "chat", None) is not None:
         if call.message.chat.type == "private":
             mark_user_active(call.from_user)
-            if not (call.data or "").startswith(("po:book:", "po:info:")):
+            if not (call.data or "").startswith("po:book:"):
                 clear_preorder_draft(call.from_user.id)
     return ContinueHandling()
 
@@ -3690,7 +3690,6 @@ def catalog_flavor_label(chat_id, category, item, count):
 
 def get_inline_flavors(chat_id: int, cat: str) -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=1)
-    neon = is_neon_60k(cat)
 
     # Сохраняем в user_data текущий список «живых» вкусов
     user_data[chat_id]["current_flavors"] = [
@@ -3703,11 +3702,7 @@ def get_inline_flavors(chat_id: int, cat: str) -> types.InlineKeyboardMarkup:
         stock  = int(item.get("stock", 0))
         label = catalog_flavor_label(chat_id, cat, item, stock)
         token = product_token(cat, flavor)
-        product_button = types.InlineKeyboardButton(text=label, callback_data=f"product|{token}")
-        if neon:
-            kb.row(product_button, types.InlineKeyboardButton(text="❓", callback_data=f"flavor_info|{token}"))
-        else:
-            kb.add(product_button)
+        kb.row(types.InlineKeyboardButton(text=label, callback_data=f"product|{token}"))
 
     kb.add(types.InlineKeyboardButton(
         text=nav_text(chat_id, "models"),
@@ -4013,9 +4008,9 @@ def flavor_info_models_screen(chat_id: int, call=None) -> None:
 
 
 NEON_TASTE_SCALES = (
-    ("taste_sweetness", "Сладость", "Sweetness"),
-    ("taste_cooling", "Охлаждение", "Cooling"),
-    ("taste_aroma_intensity", "Интенсивность аромата", "Aroma intensity"),
+    ("taste_sweetness", "🍬 Сладость", "🍬 Sweetness"),
+    ("taste_cooling", "🧊 Охлаждение", "🧊 Cooling"),
+    ("taste_aroma_intensity", "🌸 Интенсивность аромата", "🌸 Aroma intensity"),
 )
 NEON_RATING_STEPS = frozenset(Decimal(n) / 2 for n in range(11))
 
@@ -4054,15 +4049,22 @@ def neon_rating_text(item: dict, key: str) -> str:
         return ""
 
 
+def taste_scale_dots(value: float) -> str:
+    """Draw five circles for a validated whole or half-step score."""
+    full, half = divmod(int(value * 2), 2)
+    return "●" * full + "◐" * half + "○" * (5 - full - half)
+
+
 def neon_rating_lines(item: dict, language: str) -> list[str]:
     lines = []
     for key, ru_label, en_label in NEON_TASTE_SCALES:
         text = neon_rating_text(item, key)
         if text:
             label = en_label if language == "en" else ru_label
+            dots = taste_scale_dots(float(text))
             if language != "en":
                 text = text.replace(".", ",")
-            lines.append(f"{label}: {text}/5")
+            lines.append(f"{label}: {dots} ({text}/5)")
     return lines
 
 
@@ -4789,11 +4791,7 @@ def preorder_page(kb, buttons, page, route, controls=None):
     page = max(0, min(page, last))
     start = page * size
     for index in range(start, min(start + size, len(buttons))):
-        row = buttons[index]
-        if isinstance(row, tuple):
-            kb.row(*row)
-        else:
-            kb.row(row)
+        kb.row(buttons[index])
         if controls is not None:
             kb.row(*controls[index])
     arrows = []
@@ -4899,8 +4897,8 @@ def preorder_flavors_screen(chat_id, admin, shipment, token, page=0, call=None):
                     photo = model.get("photo_url", "")
                 free = lot["incoming"] - lot["held"]
                 label = catalog_flavor_label(chat_id, category, item, free)
-                buttons.append((preorder_button(label, f"po:pick:{lot['id']}:{index // ACTUAL_TASTES_PAGE_SIZE}"),
-                                preorder_button("❓", f"po:info:{lot['id']}")))
+                page_for_lot = index // ACTUAL_TASTES_PAGE_SIZE
+                buttons.append(preorder_button(label, f"po:pick:{lot['id']}:{page_for_lot}"))
             prefix = "po"
     if not admin:
         if not buttons:
@@ -5376,17 +5374,6 @@ def handle_preorder_callback(call):
         user_data[chat_id]["edit_phase"] = "choose_action"
         if action in ("inc", "dec", "edit"):
             return preorder_quantity_button(call, parts)
-    elif action == "info":
-        try:
-            with menu_lock, preorder_db() as db:
-                lot = available_preorder_lot(db, int(parts[2]))
-                category, model = preorder_catalog_model(lot)
-                info = flavor_info_alert(chat_id, preorder_catalog_flavor(lot, model), category)
-        except (PreorderError, ValueError, IndexError):
-            bot.answer_callback_query(call.id, tr(chat_id, "Вкус уже недоступен.", "This flavor is unavailable."),
-                                      show_alert=True)
-            return preorder_models_screen(chat_id, call=call)
-        return bot.answer_callback_query(call.id, info, show_alert=True)
     bot.answer_callback_query(call.id)
     try:
         if action == "home":
@@ -5400,7 +5387,7 @@ def handle_preorder_callback(call):
             bot.send_message(chat_id, "Меню /change", reply_markup=edit_action_keyboard())
         elif admin and action == "receive":
             finish_preorder_receipt(chat_id, int(parts[2]), call)
-        elif not admin and action == "pick":
+        elif not admin and action in ("pick", "info"):  # Older messages used po:info for the same flavor.
             preorder_quantity_screen(chat_id, int(parts[2]), 1, uuid.uuid4().hex[:12], call,
                                      int(parts[3]) if len(parts) > 3 else 0)
         elif not admin and action == "q":
@@ -5718,78 +5705,6 @@ def taste_scale_value(item: dict, key: str) -> int:
         return 0
 
 
-def taste_scale_dots(item: dict, key: str) -> str:
-    """Показывает шкалу 0–5 компактными заполненными и пустыми точками."""
-    value = taste_scale_value(item, key)
-    return "●" * value + "○" * (5 - value)
-
-
-def flavor_info_alert(chat_id: int, item: dict, category: str = "") -> str:
-    """Короткая карточка вкуса для Telegram alert (не более 200 символов)."""
-    language = user_data.get(chat_id, {}).get("lang") or "ru"
-    neon = is_neon_60k(category)
-    flavor = neon_flavor_name(item) if neon else re.sub(r"\s+", " ", str(item.get("flavor", ""))).strip()
-    description = str(item.get(f"description_{language}", "") or "").strip()
-    if not description:
-        fallback_key = "description_en" if language == "ru" else "description_ru"
-        description = str(item.get(fallback_key, "") or "").strip()
-    description = re.sub(r"\s+", " ", description)
-    ready = bool(item.get("taste_info_ready")) or bool(description)
-    if neon:
-        if ready or neon_rating_text(item, "taste_aroma_intensity"):
-            content = [flavor[:55], *neon_rating_lines(item, language), description]
-        else:
-            content = [flavor[:55], tr(chat_id, "Описание вкуса пока не добавлено.",
-                                       "Flavor description has not been added yet.")]
-        # Fit even emoji-heavy alerts. Put every rating ahead of the optional description.
-        message = "\n".join(line for line in content if line)
-        return message.encode("utf-16-le")[:200 * 2].decode("utf-16-le", errors="ignore")
-
-    if not ready:
-        message = tr(
-            chat_id,
-            f"{flavor}\nОписание вкуса пока не добавлено.",
-            f"{flavor}\nFlavor description has not been added yet.",
-        )
-        return message[:195]
-
-    sweet = taste_scale_dots(item, "taste_sweetness")
-    cooling = taste_scale_dots(item, "taste_cooling")
-    sour = taste_scale_dots(item, "taste_sourness")
-    description = description[:95]
-    message = tr(
-        chat_id,
-        f"{flavor[:55]}\n{description}\n"
-        f"Сладость: {sweet} · Холодок: {cooling} · Кислинка: {sour}",
-        f"{flavor[:55]}\n{description}\n"
-        f"Sweetness: {sweet} · Cooling: {cooling} · Sourness: {sour}",
-    )
-    return message[:195]
-
-
-@ensure_user
-@bot.callback_query_handler(
-    func=lambda call: call.data and call.data.startswith("flavor_info|")
-)
-def handle_flavor_info(call):
-    chat_id = call.from_user.id
-    init_user(chat_id)
-    token = call.data.split("|", 1)[1]
-    resolved = resolve_product(token)
-    if not resolved:
-        return bot.answer_callback_query(
-            call.id,
-            t(chat_id, "error_invalid"),
-            show_alert=True,
-        )
-    category, item = resolved
-    bot.answer_callback_query(
-        call.id,
-        flavor_info_alert(chat_id, item, category),
-        show_alert=True,
-    )
-
-
 def catalog_flavor_details(chat_id, cat, item):
     flavor = item["flavor"]
     neon = is_neon_60k(cat)
@@ -5812,9 +5727,9 @@ def catalog_flavor_details(chat_id, cat, item):
         lines.extend(neon_rating_lines(item, language))
         lines.append("")
     elif not neon and info_ready:
-        sweet = taste_scale_dots(item, "taste_sweetness")
-        cooling = taste_scale_dots(item, "taste_cooling")
-        sour = taste_scale_dots(item, "taste_sourness")
+        sweet = taste_scale_dots(taste_scale_value(item, "taste_sweetness"))
+        cooling = taste_scale_dots(taste_scale_value(item, "taste_cooling"))
+        sour = taste_scale_dots(taste_scale_value(item, "taste_sourness"))
         lines.extend([
             tr(chat_id, f"🍬 Сладость: {sweet}", f"🍬 Sweetness: {sweet}"),
             tr(chat_id, f"🧊 Холодок: {cooling}", f"🧊 Cooling: {cooling}"),
@@ -5825,7 +5740,7 @@ def catalog_flavor_details(chat_id, cat, item):
 
 
 @ensure_user
-@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith("product|"))
+@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith(("product|", "flavor_info|")))
 def handle_flavor(call):
     chat_id = call.from_user.id
     init_user(chat_id)
@@ -5837,7 +5752,8 @@ def handle_flavor(call):
     cat, item = resolved
     stock = int(item.get("stock", 0))
     if stock <= 0:
-        return bot.answer_callback_query(call.id, t(chat_id, "error_out_of_stock"), show_alert=True)
+        bot.answer_callback_query(call.id, t(chat_id, "error_out_of_stock"), show_alert=True)
+        return recover_catalog_screen(chat_id, call)
     bot.answer_callback_query(call.id)
     in_cart = cart_quantity(chat_id, cat, item["flavor"])
     price_all = accepted_price_text(chat_id, menu[cat]["price"], 1)
