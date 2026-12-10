@@ -72,7 +72,7 @@ PROOF_REQUIRED_DELIVERY_METHODS = {
     "rub", "dollar", "euro", "uah", "iban", "crypto",
 }
 
-BOT_VERSION = "2026.12.10-order-buttons-v59"
+BOT_VERSION = "2026.12.10-payment-copy-v60"
 GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
 # Search context for this Alanya delivery shop; the customer's original text is retained.
 DELIVERY_SEARCH_CONTEXT = os.getenv("DELIVERY_SEARCH_CONTEXT", "Alanya, Antalya, Türkiye").strip()
@@ -1222,35 +1222,93 @@ def payment_detail(method_key: str) -> str:
     return os.getenv(method[2], "").replace("\\r\\n", "\n").replace("\\n", "\n").strip()
 
 
-def payment_detail_lines(detail: str) -> list[tuple[str, str]]:
-    """Separate labels from values, keeping standalone links and wallet addresses intact."""
+# Isolate the original TR number, including its spaces. Do not reformat account data.
+_PAYMENT_IBAN = re.compile(
+    r"(?:[,;|/–—-]\s*)?(?<!\w)(?:IBAN[\s:：=–—-]*)?"
+    r"(TR[0-9]{2}(?:[^\S\r\n]*[0-9]){22})(?!\w)(?:\s*[,;|/–—-])?", re.I,
+)
+_PAYMENT_FIRST = r"имя|first name|given name|ad[ıi]?|isim"
+_PAYMENT_LAST = r"фамилия|last name|surname|family name|soyad[ıi]?|soyisim"
+_PAYMENT_HOLDER = (
+    r"(?:ф\.?\s*и\.?\s*о\.?|имя) (?:получателя|владельца(?: карты)?)|ф\.?\s*и\.?\s*о\.?|"
+    r"имя (?:и )?фамилия|полное имя|получатель|держатель(?: карты)?|владелец(?: сч[её]та| карты)?|"
+    r"full name|name(?: surname)?|recipient(?: name)?|account holder|cardholder|ad[ıi]? soyad[ıi]?|isim soyisim|al[ıi]c[ıi]"
+)
+_PAYMENT_LABEL = re.compile(
+    rf"(?<!\w)({_PAYMENT_HOLDER}|{_PAYMENT_FIRST}|{_PAYMENT_LAST}|IBAN|банк|карта|телефон|bank(?: name)?|card|phone)"
+    r"(?:[ \t]*[:：=][ \t]*|[ \t]+[-–—][ \t]+)", re.I,
+)
+
+
+def payment_input_lines(detail: str, method_key: str):
+    for raw in detail.splitlines():
+        line = raw.strip()
+        if method_key == "crypto" or "://" in line:
+            yield line
+            continue
+        # Isolate bank details even when the entire entry was pasted on one line.
+        line = _PAYMENT_IBAN.sub(r"\nIBAN: \1\n", line)
+        line = _PAYMENT_LABEL.sub(r"\n\1: ", line)
+        for part in line.splitlines():
+            part = part.strip(" \t,;|–—").lstrip("👤💳🏦🇹🇷 ").strip()
+            if method_key == "iban" and part.casefold() == "iban":
+                part += ":"
+            yield part
+
+
+def payment_detail_lines(detail: str, *, method_key: str = "") -> list[tuple[str, str]]:
+    """Разделяем и многострочные, и записанные в одну строку реквизиты."""
     result = []
     pending_label = ""
-    for line in map(str.strip, detail.splitlines()):
+    for line in payment_input_lines(detail, method_key):
         if not line:
-            continue
-        if pending_label:
-            result.append((pending_label, line))
-            pending_label = ""
             continue
         label, separator, value = line.partition(":")
         if (not separator or not 1 <= len(label) <= 60 or value.startswith("//")
                 or re.fullmatch(r"-?\d+:[a-fA-F0-9]{64}", line)):
-            result.append(("", line))
+            result.append((pending_label, line))
         elif value.strip():
             result.append((label.strip(), value.strip()))
         else:
             pending_label = label.strip()
+            continue
+        pending_label = ""
     if pending_label:
         result.append(("", pending_label + ":"))
     return result
 
 
-def payment_detail_html(detail: str) -> str:
+def payment_holder_parts(fields, method_key):
+    """Locate a recipient without guessing the order of explicitly labelled names."""
+    if method_key == "crypto":
+        return [], []
+    first = [i for i, (label, _) in enumerate(fields) if re.fullmatch(_PAYMENT_FIRST, label, re.I)]
+    last = [i for i, (label, _) in enumerate(fields) if re.fullmatch(_PAYMENT_LAST, label, re.I)]
+    if len(first) == len(last) == 1:
+        return [first[0], last[0]], [fields[first[0]][1], fields[last[0]][1]]
+    if last:
+        return [], []
+
+    named = [i for i, (label, _) in enumerate(fields) if re.fullmatch(_PAYMENT_HOLDER, label, re.I)]
+    candidates = named or first
+    if not candidates and (method_key == "iban" or any(k.lower() == "iban" for k, _ in fields)):
+        candidates = [i for i, (label, value) in enumerate(fields) if not label
+                      and not re.search(r"\d|\b(?:iban|bank|bankası|bankasi|банк)\b", value, re.I)]
+    if not 1 <= len(candidates) <= 2:
+        return [], []
+    parts = [word for i in candidates for word in fields[i][1].split()]
+    if not 2 <= len(parts) <= 4 or not all(re.fullmatch(r"[^\W\d_]+(?:[-'’][^\W\d_]+)*", p) for p in parts):
+        return [], []
+    if len(candidates) == 2 and len(parts) != 2:
+        return [], []
+    return candidates, parts
+
+
+def payment_detail_html(detail: str, *, method_key: str = "") -> str:
     """Показывает каждую часть реквизитов отдельной строкой."""
     blocks = []
-    for label, value in payment_detail_lines(detail):
-        if label:
+    for label, value in payment_detail_lines(detail, method_key=method_key):
+        if label and not (method_key == "iban" and label.casefold() == "iban"):
             blocks.append(
                 f"<b>{html.escape(label)}:</b>\n"
                 f"<code>{html.escape(value)}</code>"
@@ -1260,45 +1318,47 @@ def payment_detail_html(detail: str) -> str:
     return "\n\n".join(blocks) or f"<pre>{html.escape(detail)}</pre>"
 
 
-def payment_copy_keyboard(chat_id: int, detail: str, *, compact: bool = False):
-    """Делает каждое значение отдельной нажимаемой строкой для копирования."""
+def payment_copy_keyboard(chat_id: int, detail: str, *, method_key: str = ""):
+    """Copy only the chosen value. Full name and individual parts share one card."""
     copy_button_type = getattr(types, "CopyTextButton", None)
     if copy_button_type is None:
         return None
 
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    buttons = []
-    fields = payment_detail_lines(detail)
-    for position, (label, value) in enumerate(fields, start=1):
-        # Telegram принимает в CopyTextButton не более 256 символов.
-        if not 1 <= len(value) <= 256:
-            continue
-        visible_label = label or tr(
-            chat_id,
-            f"Реквизит {position}",
-            f"Detail {position}",
-        )
-        if compact:
-            full_button_text = "📋 Скопировать"
-            if len(fields) > 1:
-                full_button_text += f" · {visible_label}"
-        else:
-            full_button_text = f"{visible_label} — {value}"
-        button_text = (
-            full_button_text
-            if len(full_button_text) <= 64
-            else full_button_text[:61].rstrip() + "…"
-        )
-        buttons.append(
+    kb = types.InlineKeyboardMarkup()
+
+    def add_row(*items):
+        buttons = [
             types.InlineKeyboardButton(
-                text=button_text,
+                text="📋 " + (label if len(label) <= 60 else label[:59] + "…"),
                 copy_text=copy_button_type(text=value),
             )
-        )
-    if not buttons:
-        return None
-    kb.add(*buttons)
-    return kb
+            for label, value in items if 1 <= len(value) <= 256
+        ]
+        if buttons:
+            kb.row(*buttons)
+
+    fields = payment_detail_lines(detail, method_key=method_key)
+    holder, parts = payment_holder_parts(fields, method_key)
+    for index, (label, value) in enumerate(fields):
+        if index in holder:
+            if index != min(holder):
+                continue
+            full_name = value if len(holder) == 1 else " ".join(parts)
+            add_row((tr(chat_id, "Имя и фамилия" if len(parts) == 2 else "Полное имя", "Full name"), full_name))
+            if len(parts) == 2:
+                add_row((tr(chat_id, "Имя", "First name"), parts[0]),
+                        (tr(chat_id, "Фамилия", "Last name"), parts[1]))
+            else:
+                # For a multi-part name, let the user choose the exact word.
+                add_row(*[(part, part) for part in parts])
+            continue
+        if not label:
+            if len(fields) == 1:
+                label = tr(chat_id, "Скопировать", "Copy")
+            else:
+                label = tr(chat_id, f"Реквизит {index + 1}", f"Detail {index + 1}")
+        add_row((label, value))
+    return kb if kb.keyboard else None
 
 
 # ------------------------------------------------------------------------
@@ -1621,13 +1681,16 @@ def delivery_admin_cards_tick(order_id: int | None = None) -> None:
                         conn.rollback()
                         continue
                     row = dict(raw)
-                    # Upgrade older saved keyboards too. Final cards retain only
-                    # points; active cards keep the currently open payment menu.
+                    markup = (types.InlineKeyboardMarkup.de_json(row['keyboard_json'])
+                              if row['keyboard_json'] != 'null' else types.InlineKeyboardMarkup())
                     if row['order_status'] == 'delivered':
-                        markup = delivered_order_keyboard(current_id)
+                        # Preserve the payment picker across status/points refreshes.
+                        # Never reintroduce Cancel, OMW or Delivered on a final card.
+                        choosing = any(b.callback_data == f"payment_back|{current_id}|done"
+                                       for buttons in markup.keyboard for b in buttons)
+                        markup = (payment_methods_keyboard(current_id, "done") if choosing
+                                  else delivered_order_keyboard(current_id))
                     else:
-                        markup = (types.InlineKeyboardMarkup.de_json(row['keyboard_json'])
-                                  if row['keyboard_json'] != 'null' else types.InlineKeyboardMarkup())
                         update_order_point_buttons(markup, current_id)
                     keyboard_json = delivery_keyboard_json(markup)
                     if keyboard_json != row['keyboard_json']:
@@ -1695,7 +1758,7 @@ def delivery_admin_cards_tick(order_id: int | None = None) -> None:
         _delivery_card_worker_lock.release()
 
 
-def delivery_edit_order_markup(chat_id: int, message_id: int, reply_markup) -> bool:
+def delivery_edit_order_markup(chat_id: int, message_id: int, reply_markup, *, delivered=False) -> bool:
     """Switch menus immediately, even when the tracking worker cannot edit the card."""
     with _delivery_lifecycle_lock:
         try:
@@ -1715,8 +1778,8 @@ def delivery_edit_order_markup(chat_id: int, message_id: int, reply_markup) -> b
             conn.execute(
                 "UPDATE delivery_admin_cards SET keyboard_json = ?, "
                 "rendered_html = CASE WHEN edit_lease_until > 0 THEN '' ELSE rendered_html END "
-                "WHERE chat_id = ? AND message_id = ? AND final_html IS NULL",
-                (delivery_keyboard_json(reply_markup), chat_id, message_id),
+                "WHERE chat_id = ? AND message_id = ? AND (final_html IS NOT NULL) = ?",
+                (delivery_keyboard_json(reply_markup), chat_id, message_id, int(delivered)),
             )
             conn.commit()
         except sqlite3.Error as exc:
@@ -3128,19 +3191,30 @@ def delivery_recover_notifications() -> None:
 
 
 
-def payment_order_target(order_id: int, *, group_message_id: int | None = None):
-    """When a group button is used, require an open order and its original card."""
+def payment_order_target(order_id: int, *, group_message_id: int | None = None, delivered=False):
+    """Group actions must match both the original card and its current delivery state."""
     connection = get_db_connection()
     try:
-        return connection.execute(
-            "SELECT chat_id, total, items_json, delivery_currency, delivery_address "
-            "FROM orders WHERE order_id = ? AND (? IS NULL OR ("
-            "order_status IN ('active', 'omw') AND delivered_at IS NULL AND "
-            "(order_group_message_id IS NULL OR order_group_message_id = ?)))",
-            (order_id, group_message_id, group_message_id),
+        row = connection.execute(
+            "SELECT o.chat_id, o.total, o.items_json, o.delivery_currency, o.delivery_address, "
+            "o.order_status, o.delivered_at, COALESCE(o.order_group_message_id, c.message_id) "
+            "FROM orders o LEFT JOIN delivery_admin_cards c ON c.order_id = o.order_id AND c.chat_id = ? "
+            "WHERE o.order_id = ?", (GROUP_CHAT_ID, order_id),
         ).fetchone()
     finally:
         connection.close()
+    if not row:
+        return None
+    if group_message_id is not None:
+        status, delivered_at, card_id = row[5:]
+        if card_id is not None and card_id != group_message_id:
+            return None
+        if delivered:
+            if status != "delivered" or not delivered_at or card_id is None:
+                return None
+        elif status not in ("active", "omw") or delivered_at is not None:
+            return None
+    return row[:5]
 
 
 def google_maps_url(address: str | None) -> str | None:
@@ -3217,9 +3291,16 @@ def update_order_point_buttons(markup, order_id):
     markup.row(*buttons)
 
 
+def payment_menu_button(order_id: int, source: str):
+    return types.InlineKeyboardButton(
+        text="💳 Выслать реквизиты", callback_data=f"payment_menu|{order_id}|{source}",
+    )
+
+
 def delivered_order_keyboard(order_id: int) -> types.InlineKeyboardMarkup:
-    """Ручное начисление остаётся доступным после завершения доставки."""
+    """Доступны реквизиты и баллы, повторное завершение заказа исключено."""
     kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(payment_menu_button(order_id, "done"))
     kb.row(*point_buttons("order", order_id))
     return kb
 
@@ -3327,19 +3408,20 @@ def apply_manual_point_credit(order_id, expected_chat_id, amount, admin_id, sour
                                       source_chat_id, source_message_id)
 
 
-def payment_methods_keyboard(order_id: int) -> types.InlineKeyboardMarkup:
+def payment_methods_keyboard(order_id: int, source: str = "") -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=2)
+    suffix = f"|{source}" if source else ""
     buttons = [
         types.InlineKeyboardButton(
             text=method[0],
-            callback_data=f"payment_send|{order_id}|{method_key}",
+            callback_data=f"payment_send|{order_id}|{method_key}{suffix}",
         )
         for method_key, method in PAYMENT_METHODS.items()
     ]
     kb.add(*buttons)
     kb.add(types.InlineKeyboardButton(
         text="⬅️ Назад к управлению заказом",
-        callback_data=f"payment_back|{order_id}",
+        callback_data=f"payment_back|{order_id}{suffix}",
     ))
     kb.row(*point_buttons("order", order_id))
     return kb
@@ -9135,7 +9217,7 @@ def show_payment_info(chat_id: int, call=None) -> None:
     if not is_owner(chat_id):
         return
     methods = [
-        (labels[0], detail) for key, labels in PAYMENT_METHODS.items()
+        (key, labels[0], detail) for key, labels in PAYMENT_METHODS.items()
         if (detail := payment_detail(key))
     ]
     back = back_to_main_keyboard(chat_id)
@@ -9145,9 +9227,9 @@ def show_payment_info(chat_id: int, call=None) -> None:
             back, call, allow_media_edit=False,
         )
 
-    for index, (title, detail) in enumerate(methods):
-        text = f"<b>{html.escape(title)}</b>\n\n{payment_detail_html(detail)}"
-        keyboard = payment_copy_keyboard(chat_id, detail, compact=True)
+    for index, (method_key, title, detail) in enumerate(methods):
+        text = f"<b>{html.escape(title)}</b>\n\n{payment_detail_html(detail, method_key=method_key)}"
+        keyboard = payment_copy_keyboard(chat_id, detail, method_key=method_key)
         if index == len(methods) - 1:
             if keyboard is None:
                 keyboard = back
@@ -9460,6 +9542,23 @@ def cmd_envcheck(message):
     bot.send_message(chat_id, text)
 
 
+def payment_source(extra):
+    # Older active cards have no suffix. A final card always uses a distinct one.
+    if not extra:
+        return ""
+    if len(extra) != 1 or extra[0] not in ("delivery", "all", "done"):
+        raise ValueError("Unexpected payment menu")
+    return extra[0]
+
+
+def payment_return_keyboard(order_id, customer_chat_id, method, source):
+    if source == "done":
+        return delivered_order_keyboard(order_id)
+    if source in ("delivery", "all"):
+        return delivery_method_keyboard(order_id, method, show_all=source == "all")
+    return admin_order_keyboard(order_id, customer_chat_id, method)
+
+
 def reject_payment_callback(call) -> bool:
     """Разрешает платёжные кнопки только владельцу в админ-группе."""
     if is_owner(call.from_user.id) and call.message.chat.id == GROUP_CHAT_ID:
@@ -9482,7 +9581,8 @@ def handle_order_menu(call):
     if reject_payment_callback(call):
         return
     try:
-        action, raw_id, *_ = call.data.split("|", 2)
+        action, raw_id, *extra = call.data.split("|")
+        source = payment_source(extra) if action in ("payment_menu", "payment_back") else ""
         order_id = int(raw_id)
         if not 0 < order_id <= 2**63 - 1:
             raise ValueError
@@ -9490,20 +9590,22 @@ def handle_order_menu(call):
         return bot.answer_callback_query(call.id, "Некорректный заказ.", show_alert=True)
 
     try:
-        row = payment_order_target(order_id, group_message_id=call.message.message_id)
+        row = payment_order_target(order_id, group_message_id=call.message.message_id, delivered=source == "done")
         if not row:
             return bot.answer_callback_query(
                 call.id, "Заказ закрыт, отменён или карточка устарела.", show_alert=True,
             )
         if action == "payment_menu":
-            markup = payment_methods_keyboard(order_id)
+            markup = payment_methods_keyboard(order_id, source)
         elif action == "order_delivered":
             markup = delivery_method_keyboard(order_id, row[3])
         elif action == "delivery_other_method":
             markup = delivery_method_keyboard(order_id, show_all=True)
         else:
-            markup = admin_order_keyboard(order_id, int(row[0]), row[3])
-        updated = delivery_edit_order_markup(call.message.chat.id, call.message.message_id, markup)
+            markup = payment_return_keyboard(order_id, int(row[0]), row[3], source)
+        updated = delivery_edit_order_markup(
+            call.message.chat.id, call.message.message_id, markup, delivered=source == "done",
+        )
     except sqlite3.Error as exc:
         print(f"Order menu {order_id}: {type(exc).__name__}", flush=True)
         updated = False
@@ -9514,6 +9616,19 @@ def handle_order_menu(call):
     bot.answer_callback_query(call.id)
 
 
+def save_open_order_payment(order_id: int, method_key: str) -> bool:
+    try:
+        with preorder_db(write=True) as db:
+            return db.execute(
+                "UPDATE orders SET delivery_currency = ? WHERE order_id = ? "
+                "AND order_status IN ('active', 'omw') AND delivered_at IS NULL",
+                (method_key, order_id),
+            ).rowcount == 1
+    except sqlite3.Error as exc:
+        print(f"Payment method save failed for order {order_id}: {type(exc).__name__}", flush=True)
+        return False
+
+
 @bot.callback_query_handler(
     func=lambda call: call.data and call.data.startswith("payment_send|")
 )
@@ -9522,8 +9637,12 @@ def handle_payment_send(call):
     if reject_payment_callback(call):
         return
     try:
-        _, order_id_raw, method_key = call.data.split("|", 2)
+        _, order_id_raw, method_key, *extra = call.data.split("|")
+        source = payment_source(extra)
+        delivered = source == "done"
         order_id = int(order_id_raw)
+        if not 0 < order_id <= 2**63 - 1:
+            raise ValueError
     except (ValueError, IndexError):
         return bot.answer_callback_query(call.id, "Некорректные данные.", show_alert=True)
 
@@ -9537,7 +9656,7 @@ def handle_payment_send(call):
             f"Сначала настройте {method[2]} в Railway Variables.",
             show_alert=True,
         )
-    order_row = payment_order_target(order_id, group_message_id=call.message.message_id)
+    order_row = payment_order_target(order_id, group_message_id=call.message.message_id, delivered=delivered)
     if not order_row:
         return bot.answer_callback_query(call.id, "Заказ закрыт, отменён или карточка устарела.", show_alert=True)
 
@@ -9545,30 +9664,28 @@ def handle_payment_send(call):
     init_user(customer_chat_id)
     order_price_all = stored_order_price_text(customer_chat_id, order_id)
     method_name = tr(customer_chat_id, method[0], method[1])
-    detail_html = payment_detail_html(detail)
-    copy_keyboard = payment_copy_keyboard(customer_chat_id, detail)
-    copy_hint = tr(
-        customer_chat_id,
-        "Нажмите на нужную строку ниже — значение сразу скопируется.",
-        "Tap the required row below to copy its value.",
-    )
+    detail_html = payment_detail_html(detail, method_key=method_key)
+    copy_keyboard = payment_copy_keyboard(customer_chat_id, detail, method_key=method_key)
+    amount_label = (tr(customer_chat_id, "Сумма заказа", "Order total") if delivered
+                    else tr(customer_chat_id, "К оплате", "Amount due"))
     message_text = tr(
         customer_chat_id,
-        f"<b>💳 Реквизиты для оплаты заказа №{order_id}</b>\n\n"
-        f"Способ: <b>{method_name}</b>\n"
-        f"К оплате: <b>{order_price_all}</b>\n"
-        f"{detail_html}\n\n"
-        f"{copy_hint}\n"
-        "После доставки бот предложит загрузить подтверждение оплаты. "
-        "При оплате наличными чек не требуется.",
-        f"<b>💳 Payment details for order #{order_id}</b>\n\n"
-        f"Method: <b>{method_name}</b>\n"
-        f"Amount due: <b>{order_price_all}</b>\n"
-        f"{detail_html}\n\n"
-        f"{copy_hint}\n"
-        "After delivery, the bot will offer to upload your payment confirmation. "
-        "No receipt is required for cash payments.",
+        f"<b>💳 Реквизиты для оплаты заказа №{order_id}</b>\n\nСпособ: <b>{method_name}</b>",
+        f"<b>💳 Payment details for order #{order_id}</b>\n\nMethod: <b>{method_name}</b>",
     )
+    message_text += f"\n{amount_label}: <b>{order_price_all}</b>\n\n{detail_html}"
+    if copy_keyboard:
+        message_text += "\n\n" + tr(
+            customer_chat_id,
+            "Нажмите нужную кнопку 📋, чтобы скопировать реквизит.",
+            "Tap a 📋 button to copy the corresponding detail.",
+        )
+    if not delivered:
+        message_text += "\n\n" + tr(
+            customer_chat_id,
+            "После доставки бот предложит загрузить подтверждение оплаты. При оплате наличными чек не требуется.",
+            "After delivery, the bot will offer to upload your payment confirmation. No receipt is required for cash payments.",
+        )
     try:
         bot.send_message(
             customer_chat_id,
@@ -9583,42 +9700,24 @@ def handle_payment_send(call):
             show_alert=True,
         )
 
-    method_saved = True
-    connection = get_db_connection()
-    cursor = connection.cursor()
-    try:
-        cursor.execute(
-            "UPDATE orders SET delivery_currency = ? "
-            "WHERE order_id = ? AND delivered_at IS NULL",
-            (method_key, order_id),
-        )
-        if cursor.rowcount != 1:
-            method_saved = False
-            connection.rollback()
-        else:
-            connection.commit()
-    except sqlite3.Error as exc:
-        method_saved = False
-        connection.rollback()
-        print(
-            f"Payment method save failed for order {order_id}: {exc}",
-            flush=True,
-        )
-    finally:
-        cursor.close()
-        connection.close()
-
-    updated = delivery_edit_order_markup(
-        chat_id=call.message.chat.id,
-        message_id=call.message.message_id,
-        reply_markup=admin_order_keyboard(order_id, customer_chat_id, method_key if method_saved else order_row[3]),
-    )
-    callback_text = f"Отправлено и сохранено: {method[0]}"
-    if not method_saved:
+    # Sending details after delivery must not change payment, receipt or delivery records.
+    selected = order_row[3]
+    if delivered:
+        callback_text = f"Реквизиты отправлены покупателю: {method[0]}."
+    elif save_open_order_payment(order_id, method_key):
+        selected = method_key
+        callback_text = f"Отправлено и сохранено: {method[0]}"
+    else:
         callback_text = (
             f"{method[0]} отправлены, но способ не сохранился. "
             "При доставке выберите его вручную."
         )
+    updated = delivery_edit_order_markup(
+        chat_id=call.message.chat.id,
+        message_id=call.message.message_id,
+        reply_markup=payment_return_keyboard(order_id, customer_chat_id, selected, source),
+        delivered=delivered,
+    )
     if not updated:
         callback_text += " Кнопки не обновились. Нажмите «Назад», чтобы не отправлять повторно."
     bot.answer_callback_query(call.id, callback_text, show_alert=True)
@@ -12914,6 +13013,7 @@ def delivery_method_keyboard(
             )
             for method in DELIVERY_METHODS
         ])
+    kb.add(payment_menu_button(order_id, "all" if show_all else "delivery"))
     kb.add(types.InlineKeyboardButton(
         text="⏪ Back",
         callback_data=f"back_to_group|{order_id}",
