@@ -72,7 +72,7 @@ PROOF_REQUIRED_DELIVERY_METHODS = {
     "rub", "dollar", "euro", "uah", "iban", "crypto",
 }
 
-BOT_VERSION = "2026.12.03-customer-points-v58"
+BOT_VERSION = "2026.12.10-order-buttons-v59"
 GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
 # Search context for this Alanya delivery shop; the customer's original text is retained.
 DELIVERY_SEARCH_CONTEXT = os.getenv("DELIVERY_SEARCH_CONTEXT", "Alanya, Antalya, Türkiye").strip()
@@ -1219,25 +1219,30 @@ def payment_detail(method_key: str) -> str:
     method = PAYMENT_METHODS.get(method_key)
     if not method:
         return ""
-    return os.getenv(method[2], "").strip().replace("\\n", "\n")
+    return os.getenv(method[2], "").replace("\\r\\n", "\n").replace("\\n", "\n").strip()
 
 
 def payment_detail_lines(detail: str) -> list[tuple[str, str]]:
-    """Разделяет реквизиты на подпись и значение для удобного копирования."""
+    """Separate labels from values, keeping standalone links and wallet addresses intact."""
     result = []
-    for raw_line in detail.splitlines():
-        line = raw_line.strip()
+    pending_label = ""
+    for line in map(str.strip, detail.splitlines()):
         if not line:
             continue
-        match = re.match(r"^([^:\n]{1,60}):\s*(.+)$", line)
-        if match:
-            label = match.group(1).strip()
-            value = match.group(2).strip()
+        if pending_label:
+            result.append((pending_label, line))
+            pending_label = ""
+            continue
+        label, separator, value = line.partition(":")
+        if (not separator or not 1 <= len(label) <= 60 or value.startswith("//")
+                or re.fullmatch(r"-?\d+:[a-fA-F0-9]{64}", line)):
+            result.append(("", line))
+        elif value.strip():
+            result.append((label.strip(), value.strip()))
         else:
-            label = ""
-            value = line
-        if value:
-            result.append((label, value))
+            pending_label = label.strip()
+    if pending_label:
+        result.append(("", pending_label + ":"))
     return result
 
 
@@ -1255,7 +1260,7 @@ def payment_detail_html(detail: str) -> str:
     return "\n\n".join(blocks) or f"<pre>{html.escape(detail)}</pre>"
 
 
-def payment_copy_keyboard(chat_id: int, detail: str):
+def payment_copy_keyboard(chat_id: int, detail: str, *, compact: bool = False):
     """Делает каждое значение отдельной нажимаемой строкой для копирования."""
     copy_button_type = getattr(types, "CopyTextButton", None)
     if copy_button_type is None:
@@ -1263,7 +1268,8 @@ def payment_copy_keyboard(chat_id: int, detail: str):
 
     kb = types.InlineKeyboardMarkup(row_width=1)
     buttons = []
-    for position, (label, value) in enumerate(payment_detail_lines(detail), start=1):
+    fields = payment_detail_lines(detail)
+    for position, (label, value) in enumerate(fields, start=1):
         # Telegram принимает в CopyTextButton не более 256 символов.
         if not 1 <= len(value) <= 256:
             continue
@@ -1272,7 +1278,12 @@ def payment_copy_keyboard(chat_id: int, detail: str):
             f"Реквизит {position}",
             f"Detail {position}",
         )
-        full_button_text = f"{visible_label} — {value}"
+        if compact:
+            full_button_text = "📋 Скопировать"
+            if len(fields) > 1:
+                full_button_text += f" · {visible_label}"
+        else:
+            full_button_text = f"{visible_label} — {value}"
         button_text = (
             full_button_text
             if len(full_button_text) <= 64
@@ -1684,32 +1695,36 @@ def delivery_admin_cards_tick(order_id: int | None = None) -> None:
         _delivery_card_worker_lock.release()
 
 
-def delivery_edit_order_markup(chat_id: int, message_id: int, reply_markup):
-    """Keep payment/delivery menus when an automatic status edit follows."""
+def delivery_edit_order_markup(chat_id: int, message_id: int, reply_markup) -> bool:
+    """Switch menus immediately, even when the tracking worker cannot edit the card."""
     with _delivery_lifecycle_lock:
+        try:
+            bot.edit_message_reply_markup(
+                chat_id=chat_id, message_id=message_id, reply_markup=reply_markup, timeout=8,
+            )
+        except Exception as exc:
+            code, description = delivery_telegram_error(exc)
+            if code != 400 or 'message is not modified' not in description:
+                print(f'Order menu {message_id}: {type(exc).__name__} ({code})', flush=True)
+                return False
+
+        # Only cache a menu Telegram accepted. A concurrent status edit in another
+        # process may still be using the previous keyboard, so force a refresh then.
         conn = get_db_connection()
         try:
-            row = conn.execute(
-                'SELECT c.order_id, o.order_status FROM delivery_admin_cards c JOIN orders o ON o.order_id = c.order_id '
-                "WHERE c.chat_id = ? AND c.message_id = ? AND c.disabled = 0 AND "
-                "(o.order_status IN ('omw', 'delivered') OR (o.order_status = 'active' AND EXISTS "
-                "(SELECT 1 FROM manual_point_credits p WHERE p.order_id = c.order_id)))",
-                (chat_id, message_id),
-            ).fetchone()
-            if row:
-                if row[1] == 'delivered':
-                    reply_markup = delivered_order_keyboard(int(row[0]))
-                conn.execute(
-                    "UPDATE delivery_admin_cards SET keyboard_json = ?, rendered_html = '', next_attempt_at = 0 "
-                    'WHERE order_id = ?', (delivery_keyboard_json(reply_markup), row[0]),
-                )
-                conn.commit()
+            conn.execute(
+                "UPDATE delivery_admin_cards SET keyboard_json = ?, "
+                "rendered_html = CASE WHEN edit_lease_until > 0 THEN '' ELSE rendered_html END "
+                "WHERE chat_id = ? AND message_id = ? AND final_html IS NULL",
+                (delivery_keyboard_json(reply_markup), chat_id, message_id),
+            )
+            conn.commit()
+        except sqlite3.Error as exc:
+            print(f'Order menu cache {message_id}: {type(exc).__name__}', flush=True)
+            return False
         finally:
             conn.close()
-        if row:
-            delivery_admin_cards_tick(order_id=int(row[0]))
-            return
-        return bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=reply_markup)
+        return True
 
 
 def delivery_finalize_admin_card(order_id: int, text: str, confirmed: bool = False) -> None:
@@ -3113,19 +3128,19 @@ def delivery_recover_notifications() -> None:
 
 
 
-def payment_order_target(order_id: int):
-    """Возвращает покупателя, сумму, состав, способ оплаты и адрес."""
+def payment_order_target(order_id: int, *, group_message_id: int | None = None):
+    """When a group button is used, require an open order and its original card."""
     connection = get_db_connection()
-    cursor = connection.cursor()
-    cursor.execute(
-        "SELECT chat_id, total, items_json, delivery_currency, delivery_address "
-        "FROM orders WHERE order_id = ?",
-        (order_id,),
-    )
-    row = cursor.fetchone()
-    cursor.close()
-    connection.close()
-    return row
+    try:
+        return connection.execute(
+            "SELECT chat_id, total, items_json, delivery_currency, delivery_address "
+            "FROM orders WHERE order_id = ? AND (? IS NULL OR ("
+            "order_status IN ('active', 'omw') AND delivered_at IS NULL AND "
+            "(order_group_message_id IS NULL OR order_group_message_id = ?)))",
+            (order_id, group_message_id, group_message_id),
+        ).fetchone()
+    finally:
+        connection.close()
 
 
 def google_maps_url(address: str | None) -> str | None:
@@ -9116,28 +9131,31 @@ def show_public_reviews(chat_id: int, page: int = 0, call=None) -> None:
 
 
 def show_payment_info(chat_id: int, call=None) -> None:
-    """Показывает владельцу его закрытые Railway-реквизиты."""
-    blocks = ["<b>💳 Мои платёжные реквизиты</b>"]
-    for method_key, (label_ru, _label_en, env_name) in PAYMENT_METHODS.items():
-        detail = payment_detail(method_key)
-        if detail:
-            blocks.append(f"<b>{label_ru}</b>\n<pre>{html.escape(detail)}</pre>")
-        else:
-            blocks.append(
-                f"<b>{label_ru}</b>\n"
-                f"⚠️ Не настроено: <code>{env_name}</code>"
-            )
-    blocks.append(
-        "Эту страницу и команду /payment может открыть только владелец бота."
-    )
-    text = "\n\n".join(blocks)
-    render_inline_screen(
-        chat_id,
-        text,
-        back_to_main_keyboard(chat_id),
-        call,
-        allow_media_edit=False,
-    )
+    """One private message per payment method, with a copy button for each value."""
+    if not is_owner(chat_id):
+        return
+    methods = [
+        (labels[0], detail) for key, labels in PAYMENT_METHODS.items()
+        if (detail := payment_detail(key))
+    ]
+    back = back_to_main_keyboard(chat_id)
+    if not methods:
+        return render_inline_screen(
+            chat_id, "Платёжные реквизиты не настроены. Проверьте /envcheck.",
+            back, call, allow_media_edit=False,
+        )
+
+    for index, (title, detail) in enumerate(methods):
+        text = f"<b>{html.escape(title)}</b>\n\n{payment_detail_html(detail)}"
+        keyboard = payment_copy_keyboard(chat_id, detail, compact=True)
+        if index == len(methods) - 1:
+            if keyboard is None:
+                keyboard = back
+            else:
+                keyboard.keyboard.extend(back.keyboard)
+        render_inline_screen(
+            chat_id, text, keyboard, call if index == 0 else None, allow_media_edit=False,
+        )
 
 
 def show_help_info(chat_id: int, call=None) -> None:
@@ -9454,54 +9472,52 @@ def reject_payment_callback(call) -> bool:
     return True
 
 
-@bot.callback_query_handler(
-    func=lambda call: call.data and call.data.startswith("payment_menu|")
-)
-def handle_payment_menu(call):
+@bot.callback_query_handler(func=lambda call: call.data and call.data.startswith((
+    "payment_menu|", "payment_back|", "order_delivered|", "delivery_other_method|",
+    "back_to_options|", "back_to_group|",
+)))
+@delivery_lifecycle_guard
+def handle_order_menu(call):
+    """Open the payment or delivery menu on the current order, including older cards."""
     if reject_payment_callback(call):
         return
     try:
-        order_id = int(call.data.split("|", 1)[1])
-    except (ValueError, IndexError):
+        action, raw_id, *_ = call.data.split("|", 2)
+        order_id = int(raw_id)
+        if not 0 < order_id <= 2**63 - 1:
+            raise ValueError
+    except (ValueError, TypeError):
         return bot.answer_callback_query(call.id, "Некорректный заказ.", show_alert=True)
-    if not payment_order_target(order_id):
-        return bot.answer_callback_query(call.id, "Заказ не найден или отменён.", show_alert=True)
-    delivery_edit_order_markup(
-        chat_id=call.message.chat.id,
-        message_id=call.message.message_id,
-        reply_markup=payment_methods_keyboard(order_id),
-    )
-    bot.answer_callback_query(call.id)
 
-
-@bot.callback_query_handler(
-    func=lambda call: call.data and call.data.startswith("payment_back|")
-)
-def handle_payment_back(call):
-    if reject_payment_callback(call):
-        return
     try:
-        order_id = int(call.data.split("|", 1)[1])
-    except (ValueError, IndexError):
-        return bot.answer_callback_query(call.id, "Некорректный заказ.", show_alert=True)
-    order_row = payment_order_target(order_id)
-    if not order_row:
-        return bot.answer_callback_query(call.id, "Заказ не найден или отменён.", show_alert=True)
-    delivery_edit_order_markup(
-        chat_id=call.message.chat.id,
-        message_id=call.message.message_id,
-        reply_markup=admin_order_keyboard(
-            order_id,
-            int(order_row[0]),
-            order_row[3],
-        ),
-    )
+        row = payment_order_target(order_id, group_message_id=call.message.message_id)
+        if not row:
+            return bot.answer_callback_query(
+                call.id, "Заказ закрыт, отменён или карточка устарела.", show_alert=True,
+            )
+        if action == "payment_menu":
+            markup = payment_methods_keyboard(order_id)
+        elif action == "order_delivered":
+            markup = delivery_method_keyboard(order_id, row[3])
+        elif action == "delivery_other_method":
+            markup = delivery_method_keyboard(order_id, show_all=True)
+        else:
+            markup = admin_order_keyboard(order_id, int(row[0]), row[3])
+        updated = delivery_edit_order_markup(call.message.chat.id, call.message.message_id, markup)
+    except sqlite3.Error as exc:
+        print(f"Order menu {order_id}: {type(exc).__name__}", flush=True)
+        updated = False
+    if not updated:
+        return bot.answer_callback_query(
+            call.id, "Не удалось обновить кнопки заказа. Попробуйте ещё раз.", show_alert=True,
+        )
     bot.answer_callback_query(call.id)
 
 
 @bot.callback_query_handler(
     func=lambda call: call.data and call.data.startswith("payment_send|")
 )
+@delivery_lifecycle_guard
 def handle_payment_send(call):
     if reject_payment_callback(call):
         return
@@ -9521,9 +9537,9 @@ def handle_payment_send(call):
             f"Сначала настройте {method[2]} в Railway Variables.",
             show_alert=True,
         )
-    order_row = payment_order_target(order_id)
+    order_row = payment_order_target(order_id, group_message_id=call.message.message_id)
     if not order_row:
-        return bot.answer_callback_query(call.id, "Заказ не найден или отменён.", show_alert=True)
+        return bot.answer_callback_query(call.id, "Заказ закрыт, отменён или карточка устарела.", show_alert=True)
 
     customer_chat_id = int(order_row[0])
     init_user(customer_chat_id)
@@ -9560,7 +9576,7 @@ def handle_payment_send(call):
             reply_markup=copy_keyboard,
         )
     except Exception as exc:
-        print(f"Payment details delivery failed for order {order_id}: {exc}")
+        print(f"Payment details delivery failed for order {order_id}: {type(exc).__name__}", flush=True)
         return bot.answer_callback_query(
             call.id,
             "Не удалось отправить пользователю. Возможно, он заблокировал бота.",
@@ -9592,10 +9608,10 @@ def handle_payment_send(call):
         cursor.close()
         connection.close()
 
-    delivery_edit_order_markup(
+    updated = delivery_edit_order_markup(
         chat_id=call.message.chat.id,
         message_id=call.message.message_id,
-        reply_markup=admin_order_keyboard(order_id, customer_chat_id, method_key),
+        reply_markup=admin_order_keyboard(order_id, customer_chat_id, method_key if method_saved else order_row[3]),
     )
     callback_text = f"Отправлено и сохранено: {method[0]}"
     if not method_saved:
@@ -9603,6 +9619,8 @@ def handle_payment_send(call):
             f"{method[0]} отправлены, но способ не сохранился. "
             "При доставке выберите его вручную."
         )
+    if not updated:
+        callback_text += " Кнопки не обновились. Нажмите «Назад», чтобы не отправлять повторно."
     bot.answer_callback_query(call.id, callback_text, show_alert=True)
 
 
@@ -12904,57 +12922,6 @@ def delivery_method_keyboard(
     return kb
 
 
-@bot.callback_query_handler(func=lambda call: call.data and call.data.startswith("order_delivered|"))
-def handle_order_delivered(call: types.CallbackQuery):
-
-    if not is_owner(call.from_user.id):
-        return bot.answer_callback_query(call.id, "Нет доступа", show_alert=True)
-    if call.message.chat.id != GROUP_CHAT_ID:
-        return bot.answer_callback_query(call.id, "Нажали не в том чате", show_alert=True)
-
-    parts = call.data.split("|")
-    if len(parts) < 2:
-        return bot.answer_callback_query(call.id, "Data error", show_alert=True)
-    try:
-        order_id = int(parts[1])
-    except ValueError:
-        return bot.answer_callback_query(call.id, "Data error", show_alert=True)
-
-    order_row = payment_order_target(order_id)
-    if not order_row:
-        return bot.answer_callback_query(call.id, "Order not found", show_alert=True)
-    preferred_method = order_row[3]
-
-    delivery_edit_order_markup(
-        chat_id=call.message.chat.id,
-        message_id=call.message.message_id,
-        reply_markup=delivery_method_keyboard(order_id, preferred_method),
-    )
-    bot.answer_callback_query(call.id)
-
-
-@bot.callback_query_handler(
-    func=lambda call: call.data and call.data.startswith("delivery_other_method|")
-)
-def handle_delivery_other_method(call: types.CallbackQuery):
-    if not is_owner(call.from_user.id):
-        return bot.answer_callback_query(call.id, "Нет доступа", show_alert=True)
-    if call.message.chat.id != GROUP_CHAT_ID:
-        return bot.answer_callback_query(call.id, "Нажали не в том чате", show_alert=True)
-    try:
-        order_id = int(call.data.split("|", 1)[1])
-    except (ValueError, IndexError):
-        return bot.answer_callback_query(call.id, "Data error", show_alert=True)
-    if not payment_order_target(order_id):
-        return bot.answer_callback_query(call.id, "Order not found", show_alert=True)
-    delivery_edit_order_markup(
-        chat_id=call.message.chat.id,
-        message_id=call.message.message_id,
-        reply_markup=delivery_method_keyboard(order_id, show_all=True),
-    )
-    bot.answer_callback_query(call.id)
-
-
 @bot.callback_query_handler(func=lambda call: call.data and call.data.startswith("deliver_currency|"))
 @delivery_lifecycle_guard
 def handle_deliver_currency(call: types.CallbackQuery):
@@ -13002,8 +12969,9 @@ def handle_deliver_currency(call: types.CallbackQuery):
 
         cur.execute(
             "SELECT chat_id, items_json, total, order_customer_message_id "
-            "FROM orders WHERE order_id = ?",
-            (order_id,),
+            "FROM orders WHERE order_id = ? AND order_status IN ('active', 'omw') "
+            "AND delivered_at IS NULL AND (order_group_message_id IS NULL OR order_group_message_id = ?)",
+            (order_id, call.message.message_id),
         )
         row = cur.fetchone()
         if not row:
@@ -13127,45 +13095,6 @@ def handle_deliver_currency(call: types.CallbackQuery):
     )
 
 
-# 3) Нажали «⏪ Back»
-@bot.callback_query_handler(func=lambda call: call.data and call.data.startswith("back_to_options|"))
-def handle_back_to_options(call: types.CallbackQuery):
-    if not is_owner(call.from_user.id):
-        return bot.answer_callback_query(call.id, "Нет доступа", show_alert=True)
-    if call.message.chat.id != GROUP_CHAT_ID:
-        return bot.answer_callback_query(call.id, "Нажали не в том чате", show_alert=True)
-    # сразу прекращаем крутилку
-    bot.answer_callback_query(call.id)
-    order_id = int(call.data.split("|", 1)[1])
-    order_row = payment_order_target(order_id)
-    if not order_row:
-        return bot.answer_callback_query(call.id, "Order not found", show_alert=True)
-    kb = admin_order_keyboard(order_id, int(order_row[0]), order_row[3])
-
-    delivery_edit_order_markup(
-        chat_id=call.message.chat.id,
-        message_id=call.message.message_id,
-        reply_markup=kb
-    )
-# 3) «Back» — возвращаем оригинальную клавиатуру (❌ и ✅) без изменения текста
-@bot.callback_query_handler(func=lambda call: call.data and call.data.startswith("back_to_group|"))
-def handle_back_to_group(call: types.CallbackQuery):
-    if not is_owner(call.from_user.id):
-        return bot.answer_callback_query(call.id, "Нет доступа", show_alert=True)
-    if call.message.chat.id != GROUP_CHAT_ID:
-        return bot.answer_callback_query(call.id, "Нажали не в том чате", show_alert=True)
-    bot.answer_callback_query(call.id)
-    _, oid = call.data.split("|", 1)
-    order_id = int(oid)
-    order_row = payment_order_target(order_id)
-    if not order_row:
-        return bot.answer_callback_query(call.id, "Order not found", show_alert=True)
-    kb = admin_order_keyboard(order_id, int(order_row[0]), order_row[3])
-    delivery_edit_order_markup(
-        chat_id=call.message.chat.id,
-        message_id=call.message.message_id,
-        reply_markup=kb
-    )
 @bot.callback_query_handler(func=lambda call: call.data and call.data.startswith("courier_on_way|"))
 @delivery_lifecycle_guard
 def handle_courier_on_way(call):
