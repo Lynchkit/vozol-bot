@@ -72,7 +72,7 @@ PROOF_REQUIRED_DELIVERY_METHODS = {
     "rub", "dollar", "euro", "uah", "iban", "crypto",
 }
 
-BOT_VERSION = "2026.12.11-delivery-zone-v62"
+BOT_VERSION = "2026.12.11-zone-notice-v63"
 GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
 # Search context for this Alanya delivery shop; the customer's original text is retained.
 DELIVERY_SEARCH_CONTEXT = os.getenv("DELIVERY_SEARCH_CONTEXT", "Alanya, Antalya, Türkiye").strip()
@@ -1918,14 +1918,12 @@ def delivery_place_point(place):
     return point
 
 
-def delivery_zone_text(chat_id):
-    return tr(chat_id, "Доставляем от Инджекума до Газипаши, включая горные посёлки.",
-              "We deliver from İncekum to Gazipaşa, including mountain villages.")
-
-
 def delivery_zone_error(chat_id):
-    return tr(chat_id, "Эта точка за пределами зоны доставки. Выберите другое место.",
-              "This location is outside our delivery area. Choose another location.")
+    return tr(
+        chat_id,
+        "📍 Этот адрес за пределами зоны доставки. Выберите точку между Инджекумом и Газипашей.",
+        "📍 This address is outside our delivery area. Choose a location between İncekum and Gazipaşa.",
+    )
 
 
 def delivery_address_coordinates(address: str) -> tuple[float, float] | None:
@@ -2355,7 +2353,7 @@ def delivery_request_destination(order_id: int, reason: str = "", force: bool = 
         return
     address = str(row['destination_address'] or '').strip()
     if row['destination_source'] == 'deferred':
-        reason = "Согласуйте место с клиентом в личке. Доставка от Инджекума до Газипаши, включая горные посёлки."
+        reason = "Согласуйте место с клиентом в личке."
     keyboard = types.InlineKeyboardMarkup(row_width=1)
     if address and len(address) <= 512 and 'http' not in address.lower():
         keyboard.add(types.InlineKeyboardButton(
@@ -2581,8 +2579,7 @@ def delivery_receive_location(message, edited: bool = False) -> None:
         return
     live_period = getattr(location, "live_period", None)
     if purpose == "destination" and not delivery_in_zone(coords):
-        delivery_group_send(order_id, "📍 Точка за пределами зоны доставки. Отправьте точку клиента "
-                             "между Инджекумом и Газипашей в ответ на тот же запрос.", "ack")
+        delivery_group_send(order_id, "📍 Точка вне зоны доставки. Отправьте другую точку в ответ на тот же запрос.", "ack")
         return
     if purpose == "destination" and live_period:
         delivery_admin_notice(order_id, "live_destination", "Для адреса клиента нужна обычная точка на карте, не Live Location.")
@@ -2715,8 +2712,7 @@ def handle_delivery_address_reply(message):
     order_id = int(target[0])
     coords = delivery_address_coordinates(address)
     if coords and not delivery_in_zone(coords):
-        return delivery_group_send(order_id, "📍 Точка вне зоны доставки. Отправьте место между Инджекумом "
-                                   "и Газипашей в ответ на тот же запрос.", "ack")
+        return delivery_group_send(order_id, "📍 Точка вне зоны доставки. Отправьте другую точку в ответ на тот же запрос.", "ack")
     if not address or len(address) > 512 or ('http' in address.lower() and coords is None):
         delivery_group_send(order_id, "Отправьте название места или адрес текстом (до 512 символов), "
                             "либо точку клиента. Ссылка без координат для этого поиска не подходит.", 'ack')
@@ -2731,7 +2727,7 @@ def handle_delivery_address_reply(message):
         try:
             place, _ = delivery_precise_place(query)
         except DeliveryRoutesError as exc:
-            reason = ("Место за пределами зоны от Инджекума до Газипаши." if exc.code == "outside_zone"
+            reason = ("Место вне зоны доставки." if exc.code == "outside_zone"
                       else "Не удалось проверить адрес.")
             return delivery_group_send(order_id, reason + " Ответьте на тот же запрос точкой клиента на карте.", "ack")
         address, place_id = query, place["id"]
@@ -3287,7 +3283,7 @@ def delivery_finish_route(claim: dict, result: dict | None, error: str | None) -
             'authorization': 'Google отклонил ключ. Проверьте Routes API, ограничения ключа и Billing.',
             'quota': 'Достигнут лимит Google Routes. Запросы временно замедлены.',
             'network': 'Google Routes временно недоступен. Повтор будет с задержкой.',
-            'outside_zone': 'Точка вне зоны доставки. Уточните место между Инджекумом и Газипашей.',
+            'outside_zone': 'Точка вне зоны доставки. Уточните место встречи у клиента.',
             'address_ambiguous': 'Точный адрес не подтверждён. Уточните его текстом или отправьте точку клиента.',
             'no_route': 'Google не нашёл маршрут. Клиенту уведомления не отправлены.',
             'invalid_request': 'Google отклонил расчёт маршрута. Проверьте адрес и настройки запроса.',
@@ -7214,7 +7210,7 @@ def checkout_address_query(value):
 
 def reset_checkout_destination(data):
     data.pop("address_candidate", None)
-    data.pop("saved_delivery_token", None)
+    data.pop("choosing_saved_delivery", None)
     data.pop("return_to_review_after_address", None)
     data.update(address="", address_place_id=None, confirmed_place=None,
                 delivery_deferred=False, delivery_used_saved=False)
@@ -7243,7 +7239,7 @@ def prompt_checkout_address(chat_id, *, call=None, reason="", editing=False):
     data = user_data[chat_id]
     if editing:
         data.pop("address_candidate", None)
-        data.pop("saved_delivery_token", None)
+        data.pop("choosing_saved_delivery", None)
         data["return_to_review_after_address"] = True
     else:
         reset_checkout_destination(data)
@@ -7264,7 +7260,7 @@ def prompt_checkout_address(chat_id, *, call=None, reason="", editing=False):
         )
     instructions += tr(chat_id, "\n\nВремя, подъезд и этаж добавьте в комментарии.",
                        "\n\nAdd the delivery time, entrance and floor in the comment.")
-    text = "\n\n".join(part for part in (title, reason, delivery_zone_text(chat_id), instructions) if part)
+    text = "\n\n".join(part for part in (title, reason, instructions) if part)
     bot.send_message(chat_id, text, reply_markup=address_keyboard(chat_id, "review" if editing else "cart"))
 
 
@@ -7415,6 +7411,7 @@ def ask_saved_or_new_delivery_data(
 
     if row:
         last_address, last_contact, _ = row
+        data["choosing_saved_delivery"] = True
         kb = types.InlineKeyboardMarkup(row_width=1)
         kb.add(types.InlineKeyboardButton(
             text=tr(chat_id, "✅ Использовать сохранённые данные", "✅ Use saved details"),
@@ -7424,9 +7421,6 @@ def ask_saved_or_new_delivery_data(
             text=tr(chat_id, "✏️ Ввести новые данные", "✏️ Enter new details"),
             callback_data="enter_new_data",
         ))
-        token = uuid.uuid4().hex[:16]
-        data["saved_delivery_token"] = token
-        kb.add(types.InlineKeyboardButton(delivery_later_label(chat_id), callback_data=f"later:{token}"))
         kb.add(types.InlineKeyboardButton(
             text=nav_text(chat_id, "cart"),
             callback_data="back_to_cart",
@@ -7448,7 +7442,7 @@ def ask_saved_or_new_delivery_data(
         )
         render_inline_screen(
             chat_id,
-            saved_data_text + "\n\n" + delivery_zone_text(chat_id),
+            saved_data_text,
             kb,
             call,
             allow_media_edit=False,
@@ -7654,16 +7648,12 @@ def show_comment_choice(chat_id: int, call=None) -> None:
 
 
 @bot.callback_query_handler(func=lambda c: (c.data or "").startswith("later:"))
-def handle_saved_delivery_later(call):
-    chat_id = call.from_user.id
-    data = user_data.get(chat_id, {})
-    token = data.get("saved_delivery_token")
-    if (not call.message or call.message.chat.id != chat_id or not token or not data.get("cart")
-            or call.data != "later:" + token or data.pop("saved_delivery_token", None) != token):
-        return bot.answer_callback_query(call.id, tr(chat_id, "Этот выбор устарел.", "This selection has expired."))
-    bot.answer_callback_query(call.id)
-    disable_inline_keyboard(call)
-    accept_checkout_address(chat_id, "", deferred=True)
+def handle_expired_saved_delivery_later(call):
+    # Legacy buttons from v62 must never bypass the new-address step.
+    return bot.answer_callback_query(call.id, tr(
+        call.from_user.id, "Откройте оформление и нажмите «Ввести новые данные».",
+        "Open checkout and choose “Enter new details”.",
+    ))
 
 
 @ensure_user
@@ -7672,7 +7662,7 @@ def handle_use_last_data(call):
     chat_id = call.from_user.id
     init_user(chat_id)
     data = user_data[chat_id]
-    if not data.get("saved_delivery_token") or not call.message or call.message.chat.id != chat_id:
+    if not call.message or call.message.chat.id != chat_id or not data.pop("choosing_saved_delivery", None):
         return bot.answer_callback_query(call.id, tr(chat_id, "Этот выбор устарел.", "This selection has expired."))
     reset_checkout_destination(data)
     bot.answer_callback_query(call.id)
@@ -7693,7 +7683,7 @@ def handle_use_last_data(call):
 def handle_enter_new_data(call):
     chat_id = call.from_user.id
     init_user(chat_id)
-    if not call.message or call.message.chat.id != chat_id or not user_data[chat_id].pop("saved_delivery_token", None):
+    if not call.message or call.message.chat.id != chat_id or not user_data[chat_id].pop("choosing_saved_delivery", None):
         return bot.answer_callback_query(call.id, tr(chat_id, "Этот выбор устарел.", "This selection has expired."))
     bot.answer_callback_query(call.id)
     handle_new_checkout_address(chat_id, call)
@@ -7911,7 +7901,7 @@ def accept_checkout_address(chat_id, address, *, place_id=None, place_point=None
         return prompt_checkout_address(chat_id, call=call, reason=delivery_zone_error(chat_id),
                                        editing=bool(data.get("return_to_review_after_address")))
     data.pop("address_candidate", None)
-    data.pop("saved_delivery_token", None)
+    data.pop("choosing_saved_delivery", None)
     data.update(address=address, address_place_id=place_id, delivery_deferred=deferred,
                 confirmed_place=(address, place_id, place_point) if place_id else None,
                 wait_for_address=False, wait_for_comment=False, delivery_used_saved=bool(saved_contact))
@@ -7943,7 +7933,7 @@ def request_delivery_contact(chat_id, call=None):
         disable_inline_keyboard(call)
     parts = [tr(chat_id, "<b>1/3 · Доставка</b>", "<b>1/3 · Delivery</b>")]
     if data.get("delivery_deferred"):
-        parts.append(delivery_later_text(chat_id) + " " + delivery_zone_text(chat_id))
+        parts.append(delivery_later_text(chat_id))
     parts.append(tr(chat_id, "Укажите телефон или Telegram-ник для связи.",
                     "Enter your phone number or Telegram username."))
     bot.send_message(chat_id, "\n\n".join(parts), parse_mode="HTML", reply_markup=contact_keyboard(chat_id))
