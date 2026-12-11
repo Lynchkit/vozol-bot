@@ -14,7 +14,7 @@ import math
 import time
 import uuid
 from functools import wraps
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from decimal import Decimal
 import pytz
@@ -72,7 +72,7 @@ PROOF_REQUIRED_DELIVERY_METHODS = {
     "rub", "dollar", "euro", "uah", "iban", "crypto",
 }
 
-BOT_VERSION = "2026.12.11-zone-notice-v63"
+BOT_VERSION = "2026.12.11-preorder-notice-v64"
 GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
 # Search context for this Alanya delivery shop; the customer's original text is retained.
 DELIVERY_SEARCH_CONTEXT = os.getenv("DELIVERY_SEARCH_CONTEXT", "Alanya, Antalya, Türkiye").strip()
@@ -3669,61 +3669,53 @@ def is_permanent_delivery_error(exc: Exception) -> bool:
     )
 
 
+BROADCAST_RECIPIENTS = (
+    "SELECT chat_id, language FROM users WHERE chat_id > 0 AND (is_active IS NULL OR is_active = 1)"
+)
+
+
+def broadcast_to_users(deliver, *, still_available=None):
+    """Share recipient filtering, pacing and delivery status updates between broadcasts."""
+    with closing(get_db_connection()) as db:
+        recipients = db.execute(BROADCAST_RECIPIENTS).fetchall()
+        sent = failed = 0
+        updates = []
+
+        def flush():
+            if updates:
+                with db:
+                    db.executemany(
+                        "UPDATE users SET is_active=?, inactive_reason=?, status_updated_at=? WHERE chat_id=?",
+                        updates,
+                    )
+                updates.clear()
+
+        for chat_id, language in recipients:
+            if still_available and not still_available(db):
+                break
+            try:
+                deliver(chat_id, language)
+            except Exception as exc:
+                failed += 1
+                logging.warning("Broadcast delivery to %s failed: %s", chat_id, type(exc).__name__)
+                if is_permanent_delivery_error(exc):
+                    updates.append((0, "blocked_or_unavailable", utc_now_iso(), chat_id))
+            else:
+                sent += 1
+                updates.append((1, None, utc_now_iso(), chat_id))
+            if len(updates) >= 25:
+                flush()
+            time.sleep(0.05)
+        flush()
+        return sent, failed, len(recipients) - sent - failed
+
+
 def broadcast_message_to_users(source_chat_id: int, source_message_id: int) -> tuple[int, int]:
-    """Копирует сообщение всем пользователям, кроме подтверждённо недоступных."""
-    conn_local = get_db_connection()
-    cursor_local = conn_local.cursor()
-    cursor_local.execute(
-        "SELECT chat_id FROM users WHERE is_active IS NULL OR is_active = 1"
-    )
-    recipients = [row[0] for row in cursor_local.fetchall()]
+    """Копирует подтверждённое сообщение из MESSAGE с исходным форматированием."""
+    def deliver(chat_id, language):
+        bot.copy_message(chat_id=chat_id, from_chat_id=source_chat_id, message_id=source_message_id, parse_mode="")
 
-    sent = 0
-    failed = 0
-    status_updates: list[tuple[int, str | None, str, int]] = []
-
-    def flush_status_updates() -> None:
-        if not status_updates:
-            return
-        cursor_local.executemany(
-            """
-            UPDATE users
-               SET is_active = ?,
-                   inactive_reason = ?,
-                   status_updated_at = ?
-             WHERE chat_id = ?
-            """,
-            status_updates,
-        )
-        conn_local.commit()
-        status_updates.clear()
-
-    for recipient_id in recipients:
-        try:
-            bot.copy_message(
-                chat_id=recipient_id,
-                from_chat_id=source_chat_id,
-                message_id=source_message_id,
-                parse_mode="",
-            )
-            sent += 1
-            status_updates.append((1, None, utc_now_iso(), recipient_id))
-        except Exception as exc:
-            failed += 1
-            print(f"Broadcast failed for {recipient_id}: {exc}")
-            if is_permanent_delivery_error(exc):
-                status_updates.append(
-                    (0, "blocked_or_unavailable", utc_now_iso(), recipient_id)
-                )
-
-        if len(status_updates) >= 25:
-            flush_status_updates()
-        # Не превышаем безопасный темп массовых отправок Telegram.
-        time.sleep(0.05)
-
-    flush_status_updates()
-    cursor_local.close()
-    conn_local.close()
+    sent, failed, _ = broadcast_to_users(deliver)
     return sent, failed
 
 
@@ -5562,6 +5554,7 @@ def apply_preorder_stock():
 
 
 PREORDER_EDIT = "📝 Редактировать предзаказ"
+PREORDER_ANNOUNCE = "📢 Поставка выехала"
 PREORDER_RECEIVE = "📦 Доставка прибыла"
 
 
@@ -5639,6 +5632,17 @@ def preorder_cart_screen(chat_id, call=None, page=0, notice=None):
         render_cart_contents(chat_id, items, call, preorder=True, page=page, notice=notice)
 
 
+def preorder_available(db, shipment):
+    return db.execute(
+        "SELECT 1 FROM preorder_inventory i JOIN preorder_shipments s ON s.id=i.shipment_id "
+        "WHERE s.id=? AND s.received_at IS NULL AND i.incoming>i.held LIMIT 1", (shipment,),
+    ).fetchone() is not None
+
+
+def preorder_announce_button(shipment):
+    return preorder_button(PREORDER_ANNOUNCE, f"pa:announce:{shipment}")
+
+
 def preorder_models_screen(chat_id, admin=False, page=0, call=None, expected=None, notice=None):
     kb = types.InlineKeyboardMarkup()
     with menu_lock, preorder_db() as db:
@@ -5646,6 +5650,7 @@ def preorder_models_screen(chat_id, admin=False, page=0, call=None, expected=Non
         if expected is not None:
             require_open_shipment(db, expected)
         if admin:
+            can_announce = preorder_available(db, shipment)
             counts = {}
             for lot in db.execute("SELECT * FROM preorder_lots WHERE shipment_id=? AND incoming>0", (shipment,)):
                 name = preorder_model_name(lot)
@@ -5681,6 +5686,8 @@ def preorder_models_screen(chat_id, admin=False, page=0, call=None, expected=Non
             route = f"po:models:{shipment}"
     preorder_page(kb, buttons, page, route)
     if admin:
+        if can_announce:
+            kb.row(preorder_announce_button(shipment))
         kb.row(preorder_button("⬅️ В /change", "pa:exit"))
     else:
         add_preorder_cart_button(kb, chat_id)
@@ -5701,6 +5708,7 @@ def preorder_flavors_screen(chat_id, admin, shipment, token, page=0, call=None):
             model_key = preorder_model_key(db, shipment, category)
             lots = {row["flavor_key"]: row for row in db.execute(
                 "SELECT * FROM preorder_inventory WHERE shipment_id=? AND model_key=?", (shipment, model_key))}
+            can_announce = any(lot["incoming"] > lot["held"] for lot in lots.values())
             buttons = []
             controls = []
             for index, item in enumerate(menu[category].get("flavors", [])):
@@ -5745,6 +5753,8 @@ def preorder_flavors_screen(chat_id, admin, shipment, token, page=0, call=None):
         text += "\n\n" + tr(chat_id, "Выберите вкус. Рядом указано, сколько штук свободно для брони.",
                             "Choose a flavor. Each button shows how many units you can reserve.")
     preorder_page(kb, buttons, page, f"{prefix}:f:{shipment}:{token}", controls)
+    if admin and can_announce:
+        kb.row(preorder_announce_button(shipment))
     if not admin:
         add_preorder_cart_button(kb, chat_id)
     kb.row(preorder_button(tr(chat_id, "⬅️ К моделям", "⬅️ Models"), f"{prefix}:home"))
@@ -5918,6 +5928,104 @@ def preorder_card_screen(chat_id, admin, reservation_id, call, confirm=None, pag
             kb.row(preorder_list_button(chat_id))
         kb.row(preorder_button(tr(chat_id, "⬅️ Предзаказ", "⬅️ Preorder"), route + ":home"))
     render_inline_screen(chat_id, text, kb, call, allow_media_edit=False)
+
+
+PREORDER_ANNOUNCEMENT = {
+    "ru": (
+        "🚚 <b>Поставка выехала!</b>\n\n"
+        "Загляните в раздел «Предзаказ», чтобы посмотреть, какие модели и вкусы в пути, "
+        "и заранее забронировать любимый вкус.",
+        "📦 Открыть предзаказ",
+    ),
+    "en": (
+        "🚚 <b>Our next shipment is on its way!</b>\n\n"
+        "Open Preorder to see which models and flavors are coming and reserve your favorite flavor in advance.",
+        "📦 Open preorder",
+    ),
+}
+preorder_broadcast_running = threading.Event()
+
+
+def send_preorder_announcement(call, shipment):
+    chat_id = call.from_user.id
+
+    def deliver(recipient, language):
+        lang = user_data.get(recipient, {}).get("lang") or language
+        text, label = PREORDER_ANNOUNCEMENT.get(lang, PREORDER_ANNOUNCEMENT["ru"])
+        kb = types.InlineKeyboardMarkup()
+        kb.row(preorder_button(label, f"po:models:{shipment}:0"))
+        bot.send_message(recipient, text, parse_mode="HTML", reply_markup=kb)
+
+    try:
+        try:
+            sent, failed, skipped = broadcast_to_users(
+                deliver, still_available=lambda db: preorder_available(db, shipment),
+            )
+            if sent:
+                set_bot_setting("last_preorder_announcement", str(shipment))
+            status = "⏹ Рассылка остановлена" if skipped else "✅ Рассылка завершена"
+            result = f"<b>{status}</b>\n\nОтправлено — {sent}\nОшибок — {failed}"
+            if skipped:
+                result += f"\nПропущено — {skipped}\n\nПоставка принята или все вкусы уже забронированы."
+        except Exception:
+            logging.exception("Preorder announcement interrupted for shipment %s", shipment)
+            result = "Рассылка прервалась. Часть пользователей могла получить сообщение."
+        kb = types.InlineKeyboardMarkup()
+        kb.row(preorder_button("⬅️ К моделям", "pa:home"))
+        render_inline_screen(chat_id, result, kb, call, allow_media_edit=False)
+    finally:
+        preorder_broadcast_running.clear()
+
+
+def preorder_announcement_action(call, parts):
+    """Only a fresh confirmation from the owner's private preview may start a broadcast."""
+    chat_id = call.from_user.id
+    data = user_data[chat_id]
+    sending = parts[1] == "sendnews"
+    expired = "Откройте предпросмотр рассылки заново."
+    if len(parts) != (4 if sending else 3) or not re.fullmatch(r"[1-9][0-9]{0,17}", parts[2]):
+        return bot.answer_callback_query(call.id, expired, show_alert=True)
+    shipment = int(parts[2])
+    with broadcast_lock:
+        if preorder_broadcast_running.is_set():
+            return bot.answer_callback_query(call.id, "Рассылка уже идёт.", show_alert=True)
+        if data.get("edit_phase") != "choose_action" or (sending and data.get("preorder_preview") != call.data):
+            return bot.answer_callback_query(call.id, expired, show_alert=True)
+        data.pop("preorder_preview", None)
+        with preorder_db() as db:
+            if not preorder_available(db, shipment):
+                return bot.answer_callback_query(call.id, "В этой поставке нет доступных для брони вкусов.",
+                                                 show_alert=True)
+            count = db.execute(f"SELECT COUNT(*) FROM ({BROADCAST_RECIPIENTS})").fetchone()[0]
+        if not count:
+            return bot.answer_callback_query(call.id, "Нет доступных получателей.", show_alert=True)
+        if sending:
+            preorder_broadcast_running.set()
+        else:
+            confirm = f"pa:sendnews:{shipment}:{uuid.uuid4().hex[:16]}"
+            data["preorder_preview"] = confirm
+
+    if not sending:
+        bot.answer_callback_query(call.id)
+        text, label = PREORDER_ANNOUNCEMENT.get(data.get("lang"), PREORDER_ANNOUNCEMENT["ru"])
+        repeat = get_bot_setting("last_preorder_announcement") == str(shipment)
+        warning = "\n⚠️ Об этой поставке уже сообщали." if repeat else ""
+        preview = (f"<b>📢 Предпросмотр рассылки</b>\nПолучателей — {count}{warning}\n\n"
+                   f"{text}\n\nКнопка «{label}» откроет предзаказ.")
+        kb = types.InlineKeyboardMarkup()
+        kb.row(preorder_button("✅ Отправить всем повторно" if repeat else "✅ Отправить всем", confirm))
+        kb.row(preorder_button("❌ Отмена", "pa:home"))
+        return render_inline_screen(chat_id, preview, kb, call, allow_media_edit=False)
+
+    try:
+        bot.answer_callback_query(call.id)
+        render_inline_screen(chat_id, "⏳ Отправляю уведомления о поставке…", None, call, allow_media_edit=False)
+        threading.Thread(target=send_preorder_announcement, args=(call, shipment),
+                         name="preorder-announcement", daemon=True).start()
+    except Exception:
+        preorder_broadcast_running.clear()
+        logging.exception("Could not start announcement for shipment %s", shipment)
+        bot.send_message(chat_id, "Не удалось начать рассылку. Откройте предзаказ заново.")
 
 
 def preorder_receipt_screen(chat_id, call=None):
@@ -6290,7 +6398,11 @@ def handle_preorder_callback(call):
     init_user(chat_id)
     action = parts[1]
     if admin:
+        if action in ("announce", "sendnews"):
+            return preorder_announcement_action(call, parts)
         user_data[chat_id]["edit_phase"] = "choose_action"
+        with broadcast_lock:
+            user_data[chat_id].pop("preorder_preview", None)
         if action in ("inc", "dec", "edit"):
             return preorder_quantity_button(call, parts)
     try:
@@ -9118,6 +9230,7 @@ def cmd_change(message):
     # Переходим в режим редактирования меню
     dismiss_private_point_prompt(chat_id)
     data = user_data[chat_id]
+    data.pop("preorder_preview", None)
     data.update({
         "current_category": None,
         "wait_for_points": False,
@@ -11795,6 +11908,8 @@ def universal_handler(message):
 
     if message.chat.type == "private" and is_owner(message.from_user.id):
         phase = data.get("edit_phase")
+        if phase == "choose_action":
+            data.pop("preorder_preview", None)
         if phase == "points_lookup":
             if text in ("⬅️ Back", "❌ Cancel"):
                 data["edit_phase"] = "choose_action"
