@@ -72,7 +72,7 @@ PROOF_REQUIRED_DELIVERY_METHODS = {
     "rub", "dollar", "euro", "uah", "iban", "crypto",
 }
 
-BOT_VERSION = "2026.12.11-delivery-address-v61"
+BOT_VERSION = "2026.12.11-delivery-zone-v62"
 GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
 # Search context for this Alanya delivery shop; the customer's original text is retained.
 DELIVERY_SEARCH_CONTEXT = os.getenv("DELIVERY_SEARCH_CONTEXT", "Alanya, Antalya, Türkiye").strip()
@@ -210,7 +210,8 @@ cursor_init.execute("""
         order_group_message_id INTEGER,
         order_customer_message_id INTEGER,
         delivery_address TEXT,
-        delivery_place_id TEXT
+        delivery_place_id TEXT,
+        delivery_deferred INTEGER NOT NULL DEFAULT 0
     )
 """)
 
@@ -233,6 +234,7 @@ for column_name, column_type in (
     ("order_customer_message_id", "INTEGER"),
     ("delivery_address", "TEXT"),
     ("delivery_place_id", "TEXT"),
+    ("delivery_deferred", "INTEGER NOT NULL DEFAULT 0"),
 ):
     if column_name not in order_columns:
         cursor_init.execute(
@@ -1403,7 +1405,7 @@ def delivery_read(order_id: int) -> dict | None:
     conn.row_factory = sqlite3.Row
     try:
         row = conn.execute(
-            "SELECT d.*, o.order_status FROM delivery_tracking d "
+            "SELECT d.*, o.order_status, o.delivery_deferred FROM delivery_tracking d "
             "JOIN orders o ON o.order_id = d.order_id WHERE d.order_id = ?",
             (order_id,),
         ).fetchone()
@@ -1490,7 +1492,9 @@ def delivery_admin_status(row: dict, receipts: dict) -> str:
     finished = state in ('arrived', 'stopped')
     attention = ''
     if state == 'await_destination':
-        attention = '📍 Проверьте адрес или нажмите «Повторить поиск» под ним.'
+        attention = ('📍 Согласуйте место с клиентом в личке и отправьте его точку.'
+                     if row.get('destination_source') == 'deferred'
+                     else '📍 Уточните адрес клиента в ответ на запрос бота.')
     elif state == 'confirm_destination':
         attention = '📍 Подтвердите адрес клиента.'
     elif not finished:
@@ -1555,6 +1559,15 @@ def delivery_admin_status(row: dict, receipts: dict) -> str:
                 lines.append('— За 5 минут · отдельной отправки нет')
         elif not finished:
             lines.append(f'◦ {label} · ожидается')
+    if row.get("delivery_deferred") and state not in ("await_destination", "confirm_destination"):
+        url = None
+        point = row.get("destination_lat"), row.get("destination_lon")
+        if row.get("destination_source") == "confirmed_places" and row.get("destination_place_id"):
+            url = checkout_place_url(row.get("destination_address"), row["destination_place_id"])
+        elif row.get("destination_confirmed") and delivery_in_zone(point):
+            url = google_maps_url(f"{point[0]},{point[1]}")
+        if url:
+            lines.append(f'📍 <a href="{html.escape(url, quote=True)}">Открыть место встречи в Google Maps</a>')
     if attention:
         lines.extend(['', attention])
     return '\n'.join(lines) if len(lines) > 1 else ''
@@ -1667,7 +1680,7 @@ def delivery_admin_cards_tick(order_id: int | None = None) -> None:
                     conn.execute('BEGIN IMMEDIATE')
                     now = time.time()
                     raw = conn.execute(
-                        'SELECT c.*, d.*, o.order_status, o.points_balance_before, o.points_balance_after, '
+                        'SELECT c.*, d.*, o.order_status, o.delivery_deferred, o.points_balance_before, o.points_balance_after, '
                         'o.points_spent, o.points_earned, (SELECT COALESCE(u.points,0) FROM users u '
                         'WHERE u.chat_id=o.chat_id) AS customer_points, '
                         '(SELECT SUM(p.points) FROM manual_point_credits p WHERE p.order_id=c.order_id AND p.points>0) AS manual_added, '
@@ -1830,6 +1843,89 @@ def delivery_coordinates(lat, lon) -> tuple[float, float] | None:
     except (TypeError, ValueError, OverflowError):
         pass
     return None
+
+
+# Shop service area, not cadastral boundaries. Each row is (longitude,
+# southern latitude, northern latitude). West to east, inclusive, with
+# an inland edge for the mountain villages and a separate coastal edge.
+# Reference points: İncekum, Avsallar, Konaklı, Alanya, Mahmutlar,
+# Demirtaş, Gazipaşa. Keep the rows in ascending longitude order.
+DELIVERY_ZONE = (
+    (31.718, 36.628, 36.707),
+    (31.750, 36.619, 36.727),
+    (31.775, 36.603, 36.732),
+    (31.810, 36.586, 36.749),
+    (31.850, 36.579, 36.756),
+    (31.897, 36.565, 36.772),
+    (31.936, 36.551, 36.775),
+    (31.966, 36.536, 36.748),
+    (31.986, 36.514, 36.732),
+    (32.000, 36.514, 36.728),
+    (32.016, 36.530, 36.725),
+    (32.050, 36.514, 36.720),
+    (32.090, 36.477, 36.712),
+    (32.106, 36.457, 36.710),
+    (32.140, 36.427, 36.701),
+    (32.175, 36.390, 36.695),
+    (32.215, 36.343, 36.699),
+    (32.235, 36.313, 36.697),  # Aytap
+    (32.245, 36.301, 36.696),
+    (32.265, 36.285, 36.687),
+    (32.278, 36.255, 36.680),
+    (32.293, 36.231, 36.681),
+    (32.315, 36.222, 36.681),
+    (32.350, 36.222, 36.670),
+)
+
+
+def delivery_in_zone(point):
+    """Check the destination only. Courier positions may be outside this zone."""
+    if not isinstance(point, (tuple, list)) or len(point) != 2:
+        return False
+    coords = delivery_coordinates(*point)
+    if coords is None:
+        return False
+    lat, lon = coords
+    for (x0, low0, high0), (x1, low1, high1) in zip(DELIVERY_ZONE, DELIVERY_ZONE[1:]):
+        if x0 <= lon <= x1:
+            weight = (lon - x0) / (x1 - x0)
+            return low0 + weight * (low1 - low0) <= lat <= high0 + weight * (high1 - high0)
+    return False
+
+
+def delivery_place_point(place):
+    """Never infer serviceability from a street name, search context or place ID."""
+    location = place.get("location")
+    if not isinstance(location, dict):
+        raise DeliveryRoutesError("places_not_found")
+    point = delivery_coordinates(location.get("latitude"), location.get("longitude"))
+    if not point:
+        raise DeliveryRoutesError("places_not_found")
+    if not delivery_in_zone(point):
+        raise DeliveryRoutesError("outside_zone")
+    # An explicit district can rule out a neighbour close to the inland edge.
+    components = place.get("addressComponents", [])
+    if not isinstance(components, list):
+        raise DeliveryRoutesError("places_not_found")
+    for part in components:
+        if not isinstance(part, dict) or not isinstance(part.get("types", []), list):
+            raise DeliveryRoutesError("places_not_found")
+        if "administrative_area_level_2" not in part.get("types", []):
+            continue
+        district = str(part.get("longText") or "").strip().casefold().replace("ş", "s").replace("\u0307", "")
+        if district and district not in ("alanya", "gazipasa"):
+            raise DeliveryRoutesError("outside_zone")
+    return point
+
+
+def delivery_zone_text(chat_id):
+    return tr(chat_id, "Доставляем от Инджекума до Газипаши, включая горные посёлки.",
+              "We deliver from İncekum to Gazipaşa, including mountain villages.")
+
+
+def delivery_zone_error(chat_id):
+    return tr(chat_id, "Эта точка за пределами зоны доставки. Выберите другое место.",
+              "This location is outside our delivery area. Choose another location.")
 
 
 def delivery_address_coordinates(address: str) -> tuple[float, float] | None:
@@ -2192,6 +2288,8 @@ def delivery_search_query(address: str, with_context: bool = True) -> str:
     has_city = bool(city and city in query.casefold())
     if city == "alanya" and re.search(r"алан(?:ья|ия|ии|ье|ию|ью)", query, re.I):
         has_city = True
+    if city == "alanya" and re.search(r"\b(?:gazipa[şs]a|газипаш[аеиуы])\b", query, re.I):
+        has_city = True
     if with_context and context and not has_city:
         query += ", " + context
     return query
@@ -2256,6 +2354,8 @@ def delivery_request_destination(order_id: int, reason: str = "", force: bool = 
     if existing and not force and not refresh_existing:
         return
     address = str(row['destination_address'] or '').strip()
+    if row['destination_source'] == 'deferred':
+        reason = "Согласуйте место с клиентом в личке. Доставка от Инджекума до Газипаши, включая горные посёлки."
     keyboard = types.InlineKeyboardMarkup(row_width=1)
     if address and len(address) <= 512 and 'http' not in address.lower():
         keyboard.add(types.InlineKeyboardButton(
@@ -2270,7 +2370,7 @@ def delivery_request_destination(order_id: int, reason: str = "", force: bool = 
         f"{html.escape(address[:512] or 'Адрес не указан')}\n\n"
         + (f"{html.escape(reason)}\n\n" if reason else '')
         + instruction
-        + "Для уточнения ответьте на это сообщение новым адресом или обычной точкой КЛИЕНТА."
+        + "Ответьте на это сообщение точкой клиента на карте или точным адресом."
     )
     if existing and not force:
         # Refresh once at startup. Telegram may refuse to edit old ForceReply messages;
@@ -2411,7 +2511,8 @@ def delivery_request_courier(order_id: int) -> None:
     if not GOOGLE_MAPS_API_KEY:
         delivery_admin_notice(order_id, "missing_key", "В Railway не задан GOOGLE_MAPS_API_KEY.")
     address = str(row.get("destination_address") or "").strip()
-    if row["state"] == "await_destination" or (not row["destination_confirmed"] and (not address or "http" in address)):
+    if row["state"] == "await_destination" or (not row["destination_confirmed"] and not row.get("destination_place_id")
+                                                and (not address or "http" in address)):
         conn = get_db_connection()
         try:
             conn.execute("UPDATE delivery_tracking SET state = 'await_destination' WHERE order_id = ?", (order_id,))
@@ -2479,6 +2580,10 @@ def delivery_receive_location(message, edited: bool = False) -> None:
         delivery_admin_notice(order_id, "old_location", "Получена старая геопозиция. Отправьте свежую точку или Live Location.")
         return
     live_period = getattr(location, "live_period", None)
+    if purpose == "destination" and not delivery_in_zone(coords):
+        delivery_group_send(order_id, "📍 Точка за пределами зоны доставки. Отправьте точку клиента "
+                             "между Инджекумом и Газипашей в ответ на тот же запрос.", "ack")
+        return
     if purpose == "destination" and live_period:
         delivery_admin_notice(order_id, "live_destination", "Для адреса клиента нужна обычная точка на карте, не Live Location.")
         return
@@ -2556,6 +2661,26 @@ def delivery_receive_location(message, edited: bool = False) -> None:
                 text += " Это обычная точка. Для автоматического отслеживания нажмите OMW и отправьте Live Location. "
                 text += "Следующую обычную точку можно отправить ответом на карточку заказа."
         delivery_group_send(order_id, text, 'ack')
+        if purpose == "destination":
+            delivery_request_missing_courier(order_id)
+
+
+def delivery_request_missing_courier(order_id):
+    # With deferred delivery, the first OMW prompt is for the customer pin only.
+    delivery_admin_cards_tick(order_id=order_id)
+    row = delivery_read(order_id)
+    if not row or row["state"] != "await_location" or row["order_status"] != "omw":
+        return
+    with preorder_db() as db:
+        pending = db.execute(
+            "SELECT 1 FROM delivery_tracking_prompts WHERE order_id = ? AND purpose = 'courier'", (order_id,),
+        ).fetchone()
+    if not pending:
+        try:
+            delivery_request_courier(order_id)
+        except Exception as exc:
+            print(f"Courier prompt {order_id}: {type(exc).__name__}", flush=True)
+            delivery_admin_notice(order_id, "courier_prompt", "Нажмите OMW, чтобы отправить геопозицию курьера.")
 
 
 @bot.message_handler(func=lambda m: m.chat.id == GROUP_CHAT_ID, content_types=['location', 'venue'])
@@ -2589,10 +2714,27 @@ def handle_delivery_address_reply(message):
         return ContinueHandling()
     order_id = int(target[0])
     coords = delivery_address_coordinates(address)
+    if coords and not delivery_in_zone(coords):
+        return delivery_group_send(order_id, "📍 Точка вне зоны доставки. Отправьте место между Инджекумом "
+                                   "и Газипашей в ответ на тот же запрос.", "ack")
     if not address or len(address) > 512 or ('http' in address.lower() and coords is None):
         delivery_group_send(order_id, "Отправьте название места или адрес текстом (до 512 символов), "
                             "либо точку клиента. Ссылка без координат для этого поиска не подходит.", 'ack')
         return
+    place_id = None
+    if coords:
+        address = checkout_pin_text(*coords)
+    else:
+        query = checkout_address_query(address)
+        if not query:
+            return delivery_group_send(order_id, "Уточните адрес или отправьте точку клиента на карте.", "ack")
+        try:
+            place, _ = delivery_precise_place(query)
+        except DeliveryRoutesError as exc:
+            reason = ("Место за пределами зоны от Инджекума до Газипаши." if exc.code == "outside_zone"
+                      else "Не удалось проверить адрес.")
+            return delivery_group_send(order_id, reason + " Ответьте на тот же запрос точкой клиента на карте.", "ack")
+        address, place_id = query, place["id"]
     conn = get_db_connection()
     try:
         conn.execute('BEGIN IMMEDIATE')
@@ -2602,17 +2744,17 @@ def handle_delivery_address_reply(message):
         now = time.time()
         changed = conn.execute(
             "UPDATE delivery_tracking SET destination_address = ?, destination_revision = destination_revision + 1, "
-            "places_search_attempted = 0, destination_place_id = NULL, destination_source = ?, "
+            "places_search_attempted = 0, destination_place_id = ?, destination_source = ?, "
             "destination_lat = ?, destination_lon = ?, destination_confirmed = ?, "
-            "state = CASE WHEN courier_lat IS NULL THEN 'await_location' ELSE 'tracking' END, "
+            "state = CASE WHEN ? THEN 'confirm_destination' WHEN courier_lat IS NULL THEN 'await_location' ELSE 'tracking' END, "
             "eta_seconds = NULL, eta_at = NULL, eta_location_revision = NULL, "
             "lease_token = NULL, lease_until = 0, next_route_at = MAX(?, last_route_at + 60), "
             "last_admin_notice = NULL, error_count = 0, updated_at = ? "
             "WHERE order_id = ? AND state = 'await_destination' "
             "AND initial_notified = 0 AND five_min_notified = 0 AND arrival_notified = 0 "
             "AND EXISTS (SELECT 1 FROM orders WHERE order_id = ? AND order_status = 'omw')",
-            (address, 'admin_pin' if coords else 'address', coords[0] if coords else None,
-             coords[1] if coords else None, int(coords is not None), now, now, order_id, order_id),
+            (address, place_id, 'admin_pin' if coords else 'places_candidate', coords[0] if coords else None,
+             coords[1] if coords else None, int(coords is not None), bool(place_id), now, now, order_id, order_id),
         ).rowcount
         if changed:
             delivery_clear_destination_prompts(conn, order_id)
@@ -2621,8 +2763,10 @@ def handle_delivery_address_reply(message):
         conn.close()
     if changed:
         delivery_remember_group_message(order_id, message.message_id, 'destination_text', message.date)
-        delivery_group_send(order_id, f"✅ Адрес заказа №{order_id} уточнён.\n"
-                            f"{html.escape(address)}\n\nПоиск продолжится при свежей геопозиции курьера.", 'ack')
+        if place_id:
+            return delivery_show_candidate(order_id)
+        delivery_group_send(order_id, f"✅ Точка клиента для заказа №{order_id} сохранена.", 'ack')
+        delivery_request_missing_courier(order_id)
     else:
         delivery_group_send(order_id, "Этот запрос адреса уже закрыт.", 'ack')
 
@@ -2734,6 +2878,8 @@ def delivery_check_notifications(order_id: int) -> None:
     row = delivery_read(order_id)
     now = time.time()
     if not row or row["order_status"] != "omw" or row["state"] != "tracking" or not row["destination_confirmed"]:
+        return
+    if not delivery_in_zone((row["destination_lat"], row["destination_lon"])):
         return
     if not delivery_location_fresh(row, now):
         if row.get("location_at") is not None:
@@ -2858,7 +3004,8 @@ def handle_delivery_destination_callback(call):
         bot.answer_callback_query(call.id, "Ответьте на новый запрос бота")
         delivery_request_destination(order_id, force=True)
     else:
-        bot.answer_callback_query(call.id, "Место подтверждено. Рассчитываем время доставки.")
+        bot.answer_callback_query(call.id, "Место подтверждено.")
+        delivery_request_missing_courier(order_id)
         delivery_check_notifications(order_id)
 
 
@@ -2915,6 +3062,8 @@ def delivery_compute_google_route(row: dict) -> dict:
             coords = delivery_coordinates(endpoint.get("latitude", 0), endpoint.get("longitude", 0))
             if coords is None or not endpoint:
                 raise DeliveryRoutesError("address_ambiguous")
+            if not delivery_in_zone(coords):
+                raise DeliveryRoutesError("outside_zone")
             result.update({"coordinates": coords, "place_id": row["destination_place_id"] if row["destination_source"] == "confirmed_places" else geocoded["placeId"]})
         return result
     except DeliveryRoutesError:
@@ -2959,13 +3108,14 @@ def delivery_search_place(row: dict) -> dict:
     if not changed:
         raise DeliveryRoutesError('superseded')
     place = delivery_lookup_place(row['destination_address'])
+    delivery_place_point(place)
     return {'places_candidate': True, 'place_id': place['id']}
 
 
 def delivery_lookup_place(address: str, *, checkout=False) -> dict:
     if not GOOGLE_MAPS_API_KEY:
         raise DeliveryRoutesError("missing_key")
-    fields = "places.id"
+    fields = "places.id,places.location,places.addressComponents"
     if checkout:
         fields += ",places.displayName,places.formattedAddress,places.types"
     try:
@@ -3003,6 +3153,8 @@ def delivery_lookup_place(address: str, *, checkout=False) -> dict:
 def delivery_compute_route(row: dict) -> dict:
     if not delivery_api_claim_current(row):
         raise DeliveryRoutesError('superseded')
+    if row['destination_confirmed'] and not delivery_in_zone((row['destination_lat'], row['destination_lon'])):
+        raise DeliveryRoutesError('outside_zone')
     search_eligible = not row['destination_confirmed'] and row['destination_source'] != 'confirmed_places'
     if search_eligible and row['places_search_attempted']:
         raise DeliveryRoutesError('places_retry')
@@ -3109,8 +3261,8 @@ def delivery_finish_route(claim: dict, result: dict | None, error: str | None) -
             else:
                 errors = int(current[0]) + 1
                 backoff = min(1800, 60 * (2 ** min(errors, 5)))
-                needs_pin = (error in ('address_ambiguous', 'no_route', 'invalid_request') or
-                             str(error).startswith('places_')) and not claim['destination_confirmed']
+                needs_pin = error == 'outside_zone' or (not claim['destination_confirmed'] and (
+                    error in ('address_ambiguous', 'no_route', 'invalid_request') or str(error).startswith('places_')))
                 conn.execute(
                     "UPDATE delivery_tracking SET lease_token = NULL, lease_until = 0, error_count = ?, next_route_at = ?, "
                     "state = CASE WHEN ? THEN 'await_destination' ELSE state END WHERE order_id = ?",
@@ -3135,6 +3287,7 @@ def delivery_finish_route(claim: dict, result: dict | None, error: str | None) -
             'authorization': 'Google отклонил ключ. Проверьте Routes API, ограничения ключа и Billing.',
             'quota': 'Достигнут лимит Google Routes. Запросы временно замедлены.',
             'network': 'Google Routes временно недоступен. Повтор будет с задержкой.',
+            'outside_zone': 'Точка вне зоны доставки. Уточните место между Инджекумом и Газипашей.',
             'address_ambiguous': 'Точный адрес не подтверждён. Уточните его текстом или отправьте точку клиента.',
             'no_route': 'Google не нашёл маршрут. Клиенту уведомления не отправлены.',
             'invalid_request': 'Google отклонил расчёт маршрута. Проверьте адрес и настройки запроса.',
@@ -4348,7 +4501,7 @@ def leave_checkout_to_main(chat_id: int) -> None:
         "pending_points_spent": 0,
     })
     clear_promo_state(data)
-    data.pop("return_to_review_after_address", None)
+    reset_checkout_destination(data)
     data.pop("return_to_review_after_contact", None)
     data.pop("return_to_review_after_comment", None)
     user_data[chat_id] = data
@@ -4364,12 +4517,22 @@ def leave_checkout_to_main(chat_id: int) -> None:
     show_main_menu(chat_id)
 
 
+def delivery_later_label(chat_id):
+    return tr(chat_id, "🤷 Пока не знаю, где буду", "🤷 I don’t know where I’ll be yet")
+
+
+def delivery_later_text(chat_id):
+    return tr(chat_id, "Место встречи согласуете с курьером в личных сообщениях.",
+              "You’ll agree on a meeting point with the courier in a private chat.")
+
+
 def address_keyboard(chat_id: int, back_destination: str = "cart") -> types.ReplyKeyboardMarkup:
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)
     kb.add(types.KeyboardButton(t(chat_id, "share_location"), request_location=True))
     kb.add(t(chat_id, "choose_on_map"))
     if checkout_search_enabled():
         kb.add(t(chat_id, "enter_address_text"))
+    kb.add(delivery_later_label(chat_id))
     kb.add(nav_text(chat_id, back_destination), nav_text(chat_id, "menu"))
     return kb
 
@@ -6476,7 +6639,7 @@ def handle_go_back_to_categories(call):
         "pending_points_spent": 0,
     })
     clear_promo_state(data)
-    data.pop("return_to_review_after_address", None)
+    reset_checkout_destination(data)
     data.pop("return_to_review_after_contact", None)
     data.pop("return_to_review_after_comment", None)
     data.pop("changing_language", None)
@@ -6559,6 +6722,7 @@ def save_stock_cart_change(chat_id, new_cart):
         raise
     data.update({"pending_discount": 0, "pending_points_spent": 0, "wait_for_points": False,
                  "wait_for_address": False, "wait_for_contact": False, "wait_for_comment": False})
+    reset_checkout_destination(data)
     clear_promo_state(data)
 
 
@@ -6810,7 +6974,7 @@ def handle_back_to_cart(call):
         "pending_points_spent": 0,
     })
     clear_promo_state(data)
-    data.pop("return_to_review_after_address", None)
+    reset_checkout_destination(data)
     data.pop("return_to_review_after_contact", None)
     data.pop("return_to_review_after_comment", None)
     send_cart(chat_id, call)
@@ -7042,34 +7206,49 @@ def checkout_address_query(value):
         "тест", "нет", "незнаю", "вкомментарии", "вкомментариях", "смкомментарий", "адрес",
         "безкомментария", "выбратьточкунакарте", "поделитьсягеопозицией", "ввестиадрес",
         "test", "none", "null", "help", "address", "nocomment", "seecomment",
-        "sharelocation", "chooseonmap", "enteraddress",
+        "sharelocation", "chooseonmap", "enteraddress", "поканезнаюгдебуду", "idontknowwhereillbeyet",
     }:
         return ""
     return text
 
 
+def reset_checkout_destination(data):
+    data.pop("address_candidate", None)
+    data.pop("saved_delivery_token", None)
+    data.pop("return_to_review_after_address", None)
+    data.update(address="", address_place_id=None, confirmed_place=None,
+                delivery_deferred=False, delivery_used_saved=False)
+
+
 def verified_checkout_address(data):
-    """Only trust a pin or the exact address that the customer confirmed."""
+    """None blocks checkout. Only an explicit deferral permits a pair of NULLs."""
     if data.get("wait_for_address"):
         return None
     address = str(data.get("address") or "").strip()
-    if checkout_pin(address):
+    place_id = data.get("address_place_id")
+    if data.get("delivery_deferred") is True:
+        return (None, None) if not (address or place_id or data.get("confirmed_place")) else None
+    if not place_id and delivery_in_zone(checkout_pin(address)):
         return address, None
-    if (data.get("confirmed_address") == address and data.get("address_place_id")
-            and checkout_address_query(address) == address and address):
-        return address, data["address_place_id"]
+    # The checked coordinates stay in this checkout, bound to the confirmed result.
+    confirmed = data.get("confirmed_place")
+    if (place_id and address and isinstance(confirmed, tuple) and len(confirmed) == 3
+            and confirmed[:2] == (address, place_id) and checkout_address_query(address) == address
+            and delivery_in_zone(confirmed[2])):
+        return address, place_id
     return None
 
 
 def prompt_checkout_address(chat_id, *, call=None, reason="", editing=False):
     data = user_data[chat_id]
-    data.pop("address_candidate", None)
-    data.update(wait_for_address=True, wait_for_contact=False, wait_for_comment=False,
-                wait_for_promo=False, wait_for_points=False)
     if editing:
+        data.pop("address_candidate", None)
+        data.pop("saved_delivery_token", None)
         data["return_to_review_after_address"] = True
     else:
-        data.pop("return_to_review_after_address", None)
+        reset_checkout_destination(data)
+    data.update(wait_for_address=True, wait_for_contact=False, wait_for_comment=False,
+                wait_for_promo=False, wait_for_points=False)
     if call:
         disable_inline_keyboard(call)
     title = tr(chat_id, "<b>1/3 · Доставка</b>", "<b>1/3 · Delivery</b>")
@@ -7085,19 +7264,17 @@ def prompt_checkout_address(chat_id, *, call=None, reason="", editing=False):
         )
     instructions += tr(chat_id, "\n\nВремя, подъезд и этаж добавьте в комментарии.",
                        "\n\nAdd the delivery time, entrance and floor in the comment.")
-    text = "\n\n".join(part for part in (title, reason, instructions) if part)
+    text = "\n\n".join(part for part in (title, reason, delivery_zone_text(chat_id), instructions) if part)
     bot.send_message(chat_id, text, reply_markup=address_keyboard(chat_id, "review" if editing else "cart"))
 
 
 def checkout_address_required(chat_id, call=None):
     data = user_data[chat_id]
     editing = bool(data.get("return_to_review_after_address"))
-    if not editing:
-        data.update(address="", address_place_id=None, confirmed_address=None)
     prompt_checkout_address(
         chat_id, call=call, editing=editing,
-        reason=tr(chat_id, "📍 Сначала укажите место доставки. Комментарий не заменяет адрес.",
-                  "📍 Please provide a delivery location first. A comment alone isn't enough."),
+        reason=tr(chat_id, "📍 Укажите место или нажмите «Пока не знаю, где буду».",
+                  "📍 Send a location or tap “I don’t know where I’ll be yet”."),
     )
 
 
@@ -7107,7 +7284,20 @@ def checkout_place_url(address, place_id):
     })
 
 
-def lookup_checkout_address(chat_id, query, *, saved_contact=None):
+def delivery_precise_place(query):
+    place = delivery_lookup_place(query, checkout=True)
+    point = delivery_place_point(place)
+    kinds = place.get("types") or []
+    precise = {"street_address", "premise", "subpremise", "establishment", "point_of_interest",
+               "shopping_mall", "lodging", "hotel", "apartment_complex", "intersection"}
+    formatted = place.get("formattedAddress")
+    if (not isinstance(kinds, list) or not any(k in precise for k in kinds if isinstance(k, str))
+            or not isinstance(formatted, str) or not formatted.strip()):
+        raise DeliveryRoutesError("places_not_found")
+    return place, point
+
+
+def lookup_checkout_address(chat_id, query, *, saved_contact=None, saved_place_id=None):
     """Offer one place for explicit confirmation. Keep the result content out of SQLite."""
     data = user_data[chat_id]
     editing = bool(data.get("return_to_review_after_address"))
@@ -7124,16 +7314,10 @@ def lookup_checkout_address(chat_id, query, *, saved_contact=None):
     token = uuid.uuid4().hex[:16]
     data["address_candidate"] = {"token": token}
     try:
-        place = delivery_lookup_place(query, checkout=True)
-        kinds = place.get("types") or []
-        precise = {"street_address", "premise", "subpremise", "establishment", "point_of_interest",
-                   "shopping_mall", "lodging", "hotel", "apartment_complex", "intersection"}
+        place, point = delivery_precise_place(query)
         display = place.get("displayName") or {}
         name = display.get("text") if isinstance(display, dict) else ""
-        formatted = place.get("formattedAddress")
-        if (not isinstance(kinds, list) or not any(k in precise for k in kinds if isinstance(k, str))
-                or not isinstance(formatted, str) or not formatted.strip()):
-            raise DeliveryRoutesError("places_not_found")
+        formatted = place["formattedAddress"]
         error = None
     except DeliveryRoutesError as exc:
         error = exc.code
@@ -7142,7 +7326,9 @@ def lookup_checkout_address(chat_id, query, *, saved_contact=None):
             or data.get("address_candidate", {}).get("token") != token):
         return
     if error:
-        if error == "places_not_found":
+        if error == "outside_zone":
+            reason = delivery_zone_error(chat_id)
+        elif error == "places_not_found":
             reason = tr(chat_id, "Не удалось найти точное место. Уточните адрес или отправьте точку.",
                         "No exact place found. Add more details or send a map pin.")
         else:
@@ -7150,7 +7336,11 @@ def lookup_checkout_address(chat_id, query, *, saved_contact=None):
             reason = tr(chat_id, "Поиск адреса временно недоступен. Отправьте точку на карте.",
                         "Address search is temporarily unavailable. Please send a pin.")
         return prompt_checkout_address(chat_id, editing=editing, reason=reason)
-    candidate = {"token": token, "query": query, "place_id": place["id"], "contact": saved_contact}
+    if saved_contact and saved_place_id == place["id"]:
+        return accept_checkout_address(chat_id, query, place_id=place["id"], place_point=point,
+                                       saved_contact=saved_contact)
+    candidate = {"token": token, "query": query, "place_id": place["id"], "contact": saved_contact,
+                 "point": point}
     data["address_candidate"] = candidate
     title = tr(chat_id, "📍 Доставить сюда?", "📍 Deliver here?")
     details = [str(name or "").strip(), formatted.strip()]
@@ -7182,7 +7372,7 @@ def handle_checkout_place(call):
     if call.data.startswith("addr:edit:"):
         return prompt_checkout_address(chat_id, editing=bool(data.get("return_to_review_after_address")))
     accept_checkout_address(chat_id, candidate["query"], place_id=candidate["place_id"],
-                            saved_contact=candidate["contact"])
+                            place_point=candidate["point"], saved_contact=candidate["contact"])
 
 
 def saved_checkout_details(chat_id):
@@ -7193,10 +7383,11 @@ def saved_checkout_details(chat_id):
     if not row or not row[0] or not row[1]:
         return None
     address, contact, place_id = row
-    if checkout_pin(address):
-        return address, contact, None
+    point = checkout_pin(address)
+    if point:
+        return (address, contact, None) if delivery_in_zone(point) else None
     query = checkout_address_query(address)
-    if query and (place_id or checkout_search_enabled()):
+    if query and checkout_search_enabled():
         return query, contact, place_id
     return None
 
@@ -7211,10 +7402,8 @@ def ask_saved_or_new_delivery_data(
     data = user_data.get(chat_id, {})
 
     row = saved_checkout_details(chat_id)
-    data.pop("address_candidate", None)
-    data.pop("return_to_review_after_address", None)
-    data.update(address="", contact="", confirmed_address=None, address_place_id=None,
-                comment="", delivery_used_saved=False)
+    reset_checkout_destination(data)
+    data.update(contact="", comment="")
 
     data.update({
         "wait_for_points": False,
@@ -7235,6 +7424,9 @@ def ask_saved_or_new_delivery_data(
             text=tr(chat_id, "✏️ Ввести новые данные", "✏️ Enter new details"),
             callback_data="enter_new_data",
         ))
+        token = uuid.uuid4().hex[:16]
+        data["saved_delivery_token"] = token
+        kb.add(types.InlineKeyboardButton(delivery_later_label(chat_id), callback_data=f"later:{token}"))
         kb.add(types.InlineKeyboardButton(
             text=nav_text(chat_id, "cart"),
             callback_data="back_to_cart",
@@ -7256,7 +7448,7 @@ def ask_saved_or_new_delivery_data(
         )
         render_inline_screen(
             chat_id,
-            saved_data_text,
+            saved_data_text + "\n\n" + delivery_zone_text(chat_id),
             kb,
             call,
             allow_media_edit=False,
@@ -7461,25 +7653,39 @@ def show_comment_choice(chat_id: int, call=None) -> None:
     )
 
 
+@bot.callback_query_handler(func=lambda c: (c.data or "").startswith("later:"))
+def handle_saved_delivery_later(call):
+    chat_id = call.from_user.id
+    data = user_data.get(chat_id, {})
+    token = data.get("saved_delivery_token")
+    if (not call.message or call.message.chat.id != chat_id or not token or not data.get("cart")
+            or call.data != "later:" + token or data.pop("saved_delivery_token", None) != token):
+        return bot.answer_callback_query(call.id, tr(chat_id, "Этот выбор устарел.", "This selection has expired."))
+    bot.answer_callback_query(call.id)
+    disable_inline_keyboard(call)
+    accept_checkout_address(chat_id, "", deferred=True)
+
+
 @ensure_user
 @bot.callback_query_handler(func=lambda c: c.data == "use_last_data")
 def handle_use_last_data(call):
     chat_id = call.from_user.id
     init_user(chat_id)
-    bot.answer_callback_query(call.id)
     data = user_data[chat_id]
-    data.pop("address_candidate", None)
-    data.pop("return_to_review_after_address", None)
+    if not data.get("saved_delivery_token") or not call.message or call.message.chat.id != chat_id:
+        return bot.answer_callback_query(call.id, tr(chat_id, "Этот выбор устарел.", "This selection has expired."))
+    reset_checkout_destination(data)
+    bot.answer_callback_query(call.id)
     row = saved_checkout_details(chat_id)
     if not row:
         return handle_new_checkout_address(chat_id, call)
     address, contact, place_id = row
     data.update(wait_for_contact=False, wait_for_comment=False, wait_for_address=True, comment="")
-    if place_id or checkout_pin(address):
-        return accept_checkout_address(chat_id, address, place_id=place_id, saved_contact=contact, call=call)
-    # Old text-only addresses must go through the same validation as new entries.
+    if checkout_pin(address):
+        return accept_checkout_address(chat_id, address, saved_contact=contact, call=call)
+    # Revalidate saved place IDs too. A different result requires a new confirmation.
     disable_inline_keyboard(call)
-    lookup_checkout_address(chat_id, address, saved_contact=contact)
+    lookup_checkout_address(chat_id, address, saved_contact=contact, saved_place_id=place_id)
 
 
 @ensure_user
@@ -7487,13 +7693,14 @@ def handle_use_last_data(call):
 def handle_enter_new_data(call):
     chat_id = call.from_user.id
     init_user(chat_id)
+    if not call.message or call.message.chat.id != chat_id or not user_data[chat_id].pop("saved_delivery_token", None):
+        return bot.answer_callback_query(call.id, tr(chat_id, "Этот выбор устарел.", "This selection has expired."))
     bot.answer_callback_query(call.id)
     handle_new_checkout_address(chat_id, call)
 
 
 def handle_new_checkout_address(chat_id, call):
-    user_data[chat_id].update(address="", address_place_id=None, confirmed_address=None,
-                              contact="", delivery_used_saved=False)
+    user_data[chat_id]["contact"] = ""
     prompt_checkout_address(chat_id, call=call)
 
 
@@ -7644,6 +7851,7 @@ def handle_address_input(message):
             show_order_review(chat_id)
             return
         data['wait_for_address'] = False
+        reset_checkout_destination(data)
         data['current_category'] = None
 
         bot.send_message(
@@ -7654,6 +7862,9 @@ def handle_address_input(message):
         send_cart(chat_id)
         return
 
+    if text == delivery_later_label(chat_id) and data.get("cart") and message.from_user.id == chat_id:
+        return accept_checkout_address(chat_id, "", deferred=True)
+
     # --- Выбор на карте ---
     if text == t(chat_id, "choose_on_map"):
         bot.send_message(
@@ -7663,7 +7874,7 @@ def handle_address_input(message):
                 "Чтобы выбрать точку:\n📎 → Геопозиция → «Выбрать на карте» → метка → Отправить",
                 "To choose a point:\n📎 → Location → Choose on map → place the pin → Send",
             ),
-            reply_markup=text_entry_back_keyboard(chat_id, back_destination)
+            reply_markup=address_keyboard(chat_id, back_destination)
         )
         return
 
@@ -7693,37 +7904,49 @@ def handle_address_input(message):
     accept_checkout_address(chat_id, address)
 
 
-def accept_checkout_address(chat_id, address, *, place_id=None, saved_contact=None, call=None):
+def accept_checkout_address(chat_id, address, *, place_id=None, place_point=None,
+                            saved_contact=None, call=None, deferred=False):
     data = user_data[chat_id]
+    if not deferred and not delivery_in_zone(place_point if place_id else checkout_pin(address)):
+        return prompt_checkout_address(chat_id, call=call, reason=delivery_zone_error(chat_id),
+                                       editing=bool(data.get("return_to_review_after_address")))
     data.pop("address_candidate", None)
-    data.update(address=address, address_place_id=place_id, confirmed_address=address if place_id else None,
+    data.pop("saved_delivery_token", None)
+    data.update(address=address, address_place_id=place_id, delivery_deferred=deferred,
+                confirmed_place=(address, place_id, place_point) if place_id else None,
                 wait_for_address=False, wait_for_comment=False, delivery_used_saved=bool(saved_contact))
     if saved_contact:
         data["contact"] = saved_contact
         return show_comment_choice(chat_id, call)
     if data.pop("return_to_review_after_address", False):
-        user_data[chat_id] = data
-        bot.send_message(chat_id, tr(chat_id, "Адрес обновлён.", "Address updated."),
+        bot.send_message(chat_id, tr(chat_id, "Данные доставки обновлены.", "Delivery details updated."),
                          reply_markup=types.ReplyKeyboardRemove())
-        show_order_review(chat_id)
-        return
-    data['wait_for_contact'] = True
-    user_data[chat_id] = data
+        return show_order_review(chat_id)
+    data["contact"] = ""
+    request_delivery_contact(chat_id)
 
-    # --- Переходим к контакту ---
-    kb = contact_keyboard(chat_id)
-    bot.send_message(
-        chat_id,
-        tr(
-            chat_id,
-            "<b>1/3 · Доставка</b>\n\n"
-            "Укажите телефон или Telegram для связи:",
-            "<b>1/3 · Delivery</b>\n\n"
-            "Enter a phone number or Telegram username:",
-        ),
-        parse_mode="HTML",
-        reply_markup=kb,
-    )
+
+def checkout_contact(data):
+    contact = data.get("contact", "")
+    if not data.get("delivery_deferred"):
+        return contact
+    try:
+        return preorder_contact_value(contact)
+    except PreorderError:
+        return ""
+
+
+def request_delivery_contact(chat_id, call=None):
+    data = user_data[chat_id]
+    data.update(wait_for_contact=True, wait_for_comment=False, wait_for_address=False)
+    if call:
+        disable_inline_keyboard(call)
+    parts = [tr(chat_id, "<b>1/3 · Доставка</b>", "<b>1/3 · Delivery</b>")]
+    if data.get("delivery_deferred"):
+        parts.append(delivery_later_text(chat_id) + " " + delivery_zone_text(chat_id))
+    parts.append(tr(chat_id, "Укажите телефон или Telegram-ник для связи.",
+                    "Enter your phone number or Telegram username."))
+    bot.send_message(chat_id, "\n\n".join(parts), parse_mode="HTML", reply_markup=contact_keyboard(chat_id))
 
 
 
@@ -7780,6 +8003,12 @@ def handle_contact_input(message):
         )
         return
 
+    if data.get("delivery_deferred"):
+        try:
+            contact = preorder_contact_value(message.contact.phone_number if message.content_type == "contact" else text)
+        except PreorderError as exc:
+            return bot.send_message(chat_id, tr(chat_id, exc.ru, exc.en),
+                                    reply_markup=contact_keyboard(chat_id, back_destination))
     data['contact'] = contact
     data['wait_for_contact'] = False
     if data.pop("return_to_review_after_contact", False):
@@ -7807,21 +8036,8 @@ def show_order_review(chat_id: int, call=None) -> None:
         return
     if not verified_checkout_address(data):
         return checkout_address_required(chat_id, call)
-    if not data.get("contact"):
-        data["wait_for_contact"] = True
-        if call is not None:
-            disable_inline_keyboard(call)
-        bot.send_message(
-            chat_id,
-            tr(
-                chat_id,
-                "<b>1/3 · Доставка</b>\n\nУкажите контакт для связи:",
-                "<b>1/3 · Delivery</b>\n\nEnter your contact details:",
-            ),
-            parse_mode="HTML",
-            reply_markup=contact_keyboard(chat_id),
-        )
-        return
+    if not checkout_contact(data):
+        return request_delivery_contact(chat_id, call)
 
     data["wait_for_promo"] = False
     total_before = sum(int(item["price"]) for item in cart)
@@ -7844,7 +8060,7 @@ def show_order_review(chat_id: int, call=None) -> None:
             f"• {html.escape(cat)} — {html.escape(flavor)} × {qty} = {price * qty}₺"
         )
 
-    address = html.escape(str(data.get("address") or "—"))
+    address = delivery_later_text(chat_id) if data.get("delivery_deferred") else html.escape(data["address"])
     contact = html.escape(str(data.get("contact") or "—"))
     comment = html.escape(str(data.get("comment") or "—"))
     if user_data.get(chat_id, {}).get("lang") == "en":
@@ -8384,19 +8600,10 @@ def finalize_order(call):
     if not destination:
         return checkout_address_required(chat_id, call)
     address, place_id = destination
-    contact = data.get("contact", "")
-
+    deferred = address is None
+    contact = checkout_contact(data)
     if not contact:
-        bot.send_message(
-            chat_id,
-            tr(
-                chat_id,
-                "Не хватает адреса или контакта. Вернитесь назад и заполните данные.",
-                "Address or contact details are missing. Go back and complete them.",
-            ),
-            reply_markup=back_to_main_keyboard(chat_id),
-        )
-        return
+        return request_delivery_contact(chat_id, call)
 
     if data.get("order_processing"):
         bot.send_message(
@@ -8509,8 +8716,8 @@ def finalize_order(call):
             cursor_local.execute(
                 "INSERT INTO orders "
                 "(chat_id, items_json, total, timestamp, points_spent, points_earned, "
-                "promo_code, promo_discount, delivery_address, delivery_place_id, points_balance_before) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "promo_code, promo_discount, delivery_address, delivery_place_id, delivery_deferred, points_balance_before) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     chat_id,
                     items_json,
@@ -8522,6 +8729,7 @@ def finalize_order(call):
                     promo_discount,
                     address,
                     place_id,
+                    int(deferred),
                     current_points if user_row else None,
                 ),
             )
@@ -8551,9 +8759,10 @@ def finalize_order(call):
                     (promo_id, chat_id, order_id, promo_discount, now),
                 )
             cursor_local.execute(
-                "UPDATE users SET points = COALESCE(points,0) - ? + ?, last_address = ?, "
-                "last_place_id = ?, last_contact = ? WHERE chat_id = ?",
-                (pending_points, pts_earned, address, place_id, contact, chat_id),
+                "UPDATE users SET points = COALESCE(points,0) - ? + ?, "
+                "last_address = CASE WHEN ? THEN last_address ELSE ? END, "
+                "last_place_id = CASE WHEN ? THEN last_place_id ELSE ? END, last_contact = ? WHERE chat_id = ?",
+                (pending_points, pts_earned, deferred, address, deferred, place_id, contact, chat_id),
             )
             # Заказ и очистка сохранённой корзины фиксируются одной транзакцией.
             # Если Railway перезапустится сразу после commit, оформленный заказ
@@ -8681,8 +8890,8 @@ def finalize_order(call):
         "comment": "",
         "order_processing": False,
     })
-    data.update(address="", contact="", address_place_id=None, confirmed_address=None)
-    data.pop("address_candidate", None)
+    reset_checkout_destination(data)
+    data["contact"] = ""
     data.pop("points_before_promo", None)
     data.pop("return_to_review_after_address", None)
     data.pop("return_to_review_after_contact", None)
@@ -8721,7 +8930,12 @@ def finalize_order(call):
     first_name = getattr(call.from_user, "first_name", None)
     customer_label = f"@{username}" if username else (first_name or str(chat_id))
     safe_customer = html.escape(str(customer_label))
-    safe_address = html.escape(str(address))
+    safe_address = delivery_later_text(chat_id) if deferred else html.escape(address)
+    admin_address = (
+        '📍 <b>Место встречи по договорённости в личке.</b> '
+        f'<a href="tg://user?id={int(chat_id)}">Написать клиенту</a>'
+        if deferred else f"📍 Address: {safe_address}"
+    )
     safe_contact = html.escape(str(contact))
     safe_comment = html.escape(str(comment))
     translated_comment = html.escape(translate_to_en(str(comment)))
@@ -8741,7 +8955,7 @@ def finalize_order(call):
         f"{summary}\n\n"
         f"{promo_line_en}"
         f"Total: {format_money(total_after)}₺{conversion_suffix}\n\n"
-        f"📍 Address: {safe_address}\n"
+        f"{admin_address}\n"
         f"📱 Contact: {safe_contact}\n"
         f"💬 Comment: {translated_comment}"
     )
@@ -12500,6 +12714,7 @@ def universal_handler(message):
             "pending_points_spent": 0,
         })
         clear_promo_state(data)
+        reset_checkout_destination(data)
         bot.send_message(
             chat_id,
             tr(chat_id, "Возвращаемся в корзину.", "Back to your cart."),
@@ -12520,6 +12735,7 @@ def universal_handler(message):
             "pending_points_spent": 0,
         })
         clear_promo_state(data)
+        reset_checkout_destination(data)
         bot.send_message(
             chat_id,
             tr(chat_id, "Возвращаемся в меню.", "Back to the menu."),
@@ -13362,7 +13578,7 @@ def handle_courier_on_way(call):
     try:
         conn.execute("BEGIN IMMEDIATE")
         order = conn.execute(
-            "SELECT order_status, delivery_address, order_customer_message_id, delivery_place_id "
+            "SELECT order_status, delivery_address, order_customer_message_id, delivery_place_id, delivery_deferred "
             "FROM orders WHERE order_id = ? AND chat_id = ?", (order_id, user_chat_id),
         ).fetchone()
         if not order or str(order[0]) not in ("active", "omw"):
@@ -13371,16 +13587,25 @@ def handle_courier_on_way(call):
         customer_order_message_id = int(order[2]) if order[2] else None
         conn.execute("UPDATE orders SET order_status = 'omw' WHERE order_id = ?", (order_id,))
         coords = delivery_address_coordinates(order[1])
+        if order[4]:
+            source, coords = "deferred", None
+        elif coords and delivery_in_zone(coords):
+            source = "customer_pin"
+        elif not coords and checkout_address_query(order[1]):
+            source = "confirmed_places" if order[3] else "address"
+        else:
+            source, coords = "needs_point", None
+        needs_point = source in ("deferred", "needs_point")
         now = time.time()
         conn.execute(
             "INSERT OR IGNORE INTO delivery_tracking "
             "(order_id, customer_chat_id, group_order_message_id, destination_address, "
             "destination_source, destination_lat, destination_lon, destination_confirmed, destination_place_id, "
-            "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (order_id, user_chat_id, call.message.message_id, order[1],
-             "customer_pin" if coords else "confirmed_places" if order[3] else "address",
-             coords[0] if coords else None, coords[1] if coords else None, int(coords is not None),
-             order[3] if not coords else None, now, now),
+            "state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (order_id, user_chat_id, call.message.message_id, None if needs_point else order[1],
+             source, coords[0] if coords else None, coords[1] if coords else None, int(coords is not None),
+             order[3] if not (coords or needs_point) else None,
+             "await_destination" if needs_point else "await_location", now, now),
         )
         state = conn.execute("SELECT state FROM delivery_tracking WHERE order_id = ?", (order_id,)).fetchone()[0]
         conn.commit()
@@ -13396,7 +13621,9 @@ def handle_courier_on_way(call):
         bot.answer_callback_query(call.id, "Отслеживание уже завершено", show_alert=True)
         delivery_admin_cards_tick(order_id=order_id)
         return
-    bot.answer_callback_query(call.id, "Отправьте Live Location ответом на запрос бота 🚗")
+    bot.answer_callback_query(call.id, "Сначала укажите точку клиента." if state == "await_destination"
+                              else "Подтвердите место клиента." if state == "confirm_destination"
+                              else "Отправьте Live Location ответом на запрос бота 🚗")
     if customer_order_message_id:
         try:
             bot.edit_message_reply_markup(
@@ -13408,7 +13635,12 @@ def handle_courier_on_way(call):
     # The first customer message now contains Google ETA and is sent only
     # after the courier location and delivery destination are known.
     try:
-        delivery_request_courier(order_id)
+        if state == "await_destination":
+            delivery_request_destination(order_id, refresh_existing=True)
+        elif state == "confirm_destination":
+            delivery_show_candidate(order_id)
+        else:
+            delivery_request_courier(order_id)
     except Exception as exc:
         print(f"OMW courier prompt {order_id}: {type(exc).__name__}", flush=True)
         delivery_admin_notice(order_id, "courier_prompt", "Не удалось запросить геопозицию. Нажмите OMW ещё раз.")
