@@ -8,11 +8,15 @@ import random
 import re
 import string
 import sqlite3
+import logging
 import threading
 import math
 import time
 import uuid
 from functools import wraps
+from contextlib import closing, contextmanager
+from copy import deepcopy
+from decimal import Decimal
 import pytz
 from urllib.parse import urlencode, urlparse, parse_qs
 
@@ -68,11 +72,13 @@ PROOF_REQUIRED_DELIVERY_METHODS = {
     "rub", "dollar", "euro", "uah", "iban", "crypto",
 }
 
-BOT_VERSION = "2026.10.19-order-points-cleanup-v51"
+BOT_VERSION = "2026.12.11-preorder-notice-v64"
 GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
 # Search context for this Alanya delivery shop; the customer's original text is retained.
 DELIVERY_SEARCH_CONTEXT = os.getenv("DELIVERY_SEARCH_CONTEXT", "Alanya, Antalya, Türkiye").strip()
 GOOGLE_MAPS_REGION_CODE = os.getenv("GOOGLE_MAPS_REGION_CODE", "tr").strip().lower()
+# Disable customer text searches independently of courier routes and live location.
+CHECKOUT_PLACES_ENABLED = os.getenv("CHECKOUT_PLACES_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
 
 print("GROUP_CHAT_ID =", GROUP_CHAT_ID, flush=True)
 print("BOT_VERSION =", BOT_VERSION, flush=True)
@@ -88,9 +94,3 @@ print(
 bot = TeleBot(TOKEN, parse_mode="HTML")
 
 # ------------------------------------------------------------------------
-#   2. Пути к JSON-файлам и БД (персистентный том /data)
-# ------------------------------------------------------------------------
-DATA_DIR = os.getenv("BOT_DATA_DIR", "/data")
-os.makedirs(DATA_DIR, exist_ok=True)
-MENU_PATH = os.path.join(DATA_DIR, "menu.json")
-LANG_PATH = os.path.join(DATA_DIR, "languages.json")
