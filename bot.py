@@ -73,7 +73,7 @@ PROOF_REQUIRED_DELIVERY_METHODS = {
     "rub", "dollar", "euro", "uah", "iban", "crypto",
 }
 
-BOT_VERSION = "2026.12.28-address-fallback-v65"
+BOT_VERSION = "2026.12.29-address-history-v66"
 GOOGLE_MAPS_API_KEY = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
 # Search context for this Alanya delivery shop; the customer's original text is retained.
 DELIVERY_SEARCH_CONTEXT = os.getenv("DELIVERY_SEARCH_CONTEXT", "Alanya, Antalya, Türkiye").strip()
@@ -243,6 +243,11 @@ for column_name, column_type in (
         cursor_init.execute(
             f"ALTER TABLE orders ADD COLUMN {column_name} {column_type}"
         )
+
+cursor_init.execute(
+    "CREATE INDEX IF NOT EXISTS idx_orders_address_history "
+    "ON orders(chat_id, delivered_at DESC, order_id DESC) WHERE delivery_address IS NOT NULL"
+)
 
 # Older releases recorded positive order credits in this table. Keep their IDs and
 # Telegram message keys when extending the ledger to debits, reservations and accounts.
@@ -7708,7 +7713,7 @@ def lookup_checkout_address(chat_id, query, *, saved_contact=None, saved_place_i
         if issue == "unavailable" and error != "search_skipped":
             print(f"Checkout address lookup: {error}", flush=True)
         return accept_checkout_address(chat_id, raw, manual_issue=issue, saved_contact=saved_contact)
-    if saved_contact and saved_place_id == place["id"]:
+    if saved_place_id == place["id"]:
         return accept_checkout_address(chat_id, query, place_id=place["id"], place_point=point,
                                        saved_contact=saved_contact)
     display = place.get("displayName") or {}
@@ -7756,21 +7761,139 @@ def handle_checkout_place(call):
                             place_point=candidate["point"], saved_contact=candidate["contact"])
 
 
-def saved_checkout_details(chat_id):
-    with preorder_db() as db:
-        row = db.execute(
-            "SELECT last_address, last_contact, last_place_id FROM users WHERE chat_id = ?", (chat_id,),
-        ).fetchone()
-    if not row or not row[0] or not row[1]:
-        return None
-    address, contact, place_id = row
+ADDRESS_PAGE_SIZE = 5
+
+
+def _saved_destination(address, place_id):
+    """Check stored data locally; an old place ID by itself is never proof of a location."""
+    address = str(address or "").strip()
     point = checkout_pin(address)
     if point:
-        return (address, contact, None) if delivery_in_zone(point) else None
-    query = checkout_address_query(address)
-    if query:
-        return query, contact, place_id
+        return (address, None) if delivery_in_zone(point) else None
+    if checkout_address_query(address):
+        return address, place_id
     return None
+
+
+def _destination_key(address):
+    point = checkout_pin(address)
+    if point:
+        return point
+    # Keep building and unit numbers, unlike the query sent to Maps.
+    text = " ".join(address.lstrip("📍📌 ").split()).casefold()
+    return unicodedata.normalize("NFC", text.replace("i\u0307", "i"))
+
+
+def saved_delivery_options(chat_id):
+    """Latest delivery first. Do not copy addresses or contacts into another table."""
+    history = []
+    seen = set()
+    with preorder_db() as db:
+        profile = db.execute(
+            "SELECT last_address, last_contact, last_place_id FROM users WHERE chat_id = ?", (chat_id,),
+        ).fetchone()
+        rows = db.execute(
+            """SELECT order_id, delivery_address, delivery_place_id, delivery_address_issue
+                 FROM orders
+                WHERE chat_id = ? AND COALESCE(delivery_deferred, 0) = 0
+                  AND delivery_address IS NOT NULL
+                  AND (order_status = 'delivered'
+                       OR (order_status = 'active' AND NULLIF(delivered_at, '') IS NOT NULL))
+                ORDER BY delivered_at DESC, order_id DESC""",
+            (chat_id,),
+        )
+        for row in rows:
+            saved = _saved_destination(row["delivery_address"],
+                                       None if row["delivery_address_issue"] else row["delivery_place_id"])
+            if not saved:
+                continue
+            key = _destination_key(saved[0])
+            if key not in seen:
+                seen.add(key)
+                history.append((row["order_id"], *saved))
+
+    contact = str(profile["last_contact"] or "").strip() if profile else ""
+    last = history[0] if history else None
+    # Some older profiles predate the address columns in orders.
+    if not last and profile:
+        saved = _saved_destination(profile["last_address"], profile["last_place_id"])
+        if saved:
+            last = (None, *saved)
+    return last, contact, history
+
+
+def _saved_address_label(chat_id, address):
+    """Full HTML label for the message and a short, single-line button caption."""
+    point = checkout_pin(address)
+    if point:
+        label = address.partition("\n")[0] if "\n" in address else ""
+        name = " ".join(label.split()) or tr(chat_id, "Точка на карте", "Map pin")
+        coords = f"{point[0]:.5f}, {point[1]:.5f}"
+        url = google_maps_url(f"{point[0]},{point[1]}")
+        full = f'<a href="{html.escape(url, quote=True)}">{html.escape(name)} · {coords}</a>'
+        short = name if label else coords
+    else:
+        short = " ".join(address.lstrip("📍📌 ").split())
+        full = html.escape(short)
+    return full, short if len(short) <= 32 else short[:30].rstrip() + "…"
+
+
+def show_saved_delivery(chat_id, call=None, *, page=None):
+    """One private, replaceable screen. Only offer actions for the visible page."""
+    data = user_data[chat_id]
+    last, contact, history = saved_delivery_options(chat_id)
+    if not last:
+        prompt_checkout_address(chat_id, call=call)
+        return False
+
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    token = uuid.uuid4().hex[:16]
+    choices = {}
+
+    def button(text, action, value=None):
+        # The callback contains no address, phone number or raw order identifier.
+        key = f"saved:{token}:{len(choices)}"
+        choices[key] = (action, value)
+        return types.InlineKeyboardButton(text, callback_data=key)
+
+    lines = [tr(chat_id, "<b>1/3 · Доставка</b>", "<b>1/3 · Delivery</b>"), ""]
+    if page is None:
+        lines.extend([tr(chat_id, "Последний адрес:", "Last address:"),
+                      "📍 " + _saved_address_label(chat_id, last[1])[0]])
+        kb.add(button(tr(chat_id, "✅ Использовать последний адрес", "✅ Use last address"), "last", last))
+        kb.add(button(tr(chat_id, "📋 Посмотреть предыдущие адреса", "📋 View previous addresses"), "page", 0))
+    else:
+        pages = max(1, (len(history) + ADDRESS_PAGE_SIZE - 1) // ADDRESS_PAGE_SIZE)
+        page = min(page, pages - 1)
+        start = page * ADDRESS_PAGE_SIZE
+        heading = tr(chat_id, "<b>Предыдущие адреса</b>", "<b>Previous addresses</b>")
+        lines.append(heading + (f" · {page + 1}/{pages}" if pages > 1 else ""))
+        if not history:
+            lines.append(tr(chat_id, "Здесь появятся адреса доставленных заказов.",
+                            "Addresses from completed deliveries will appear here."))
+        for number, entry in enumerate(history[start:start + ADDRESS_PAGE_SIZE], start + 1):
+            full, short = _saved_address_label(chat_id, entry[1])
+            lines.append(f"\n<b>{number}.</b> {full}")
+            kb.add(button(f"{number}. {short}", "pick", entry))
+        arrows = []
+        if page:
+            arrows.append(button(tr(chat_id, "‹ Предыдущие", "‹ Previous"), "page", page - 1))
+        if page + 1 < pages:
+            arrows.append(button(tr(chat_id, "Следующие ›", "Next ›"), "page", page + 1))
+        if arrows:
+            kb.row(*arrows)
+
+    if contact:
+        lines.append("\n📱 " + tr(chat_id, "Контакт: ", "Contact: ") + html.escape(contact[:100]))
+    kb.add(button(tr(chat_id, "✏️ Ввести новые данные", "✏️ Enter new details"), "new"))
+    if page is not None:
+        kb.add(button(tr(chat_id, "⬅️ Назад к доставке", "⬅️ Back to delivery"), "page"))
+    else:
+        kb.add(types.InlineKeyboardButton(nav_text(chat_id, "cart"), callback_data="back_to_cart"))
+        kb.add(types.InlineKeyboardButton(nav_text(chat_id, "menu"), callback_data="go_back_to_categories"))
+    data["choosing_saved_delivery"] = choices
+    render_inline_screen(chat_id, "\n".join(lines), kb, call, allow_media_edit=False)
+    return True
 
 
 def ask_saved_or_new_delivery_data(
@@ -7779,63 +7902,14 @@ def ask_saved_or_new_delivery_data(
     points_to_spend: int = 0,
     call=None,
 ) -> bool:
-    """Показывает первый шаг checkout: сохранённые либо новые данные."""
-    data = user_data.get(chat_id, {})
-
-    row = saved_checkout_details(chat_id)
+    if call and (not call.message or call.message.chat.id != chat_id
+                 or getattr(call.message.chat, "type", "private") != "private"):
+        return False
+    data = user_data[chat_id]
     reset_checkout_destination(data)
-    data.update(contact="", comment="")
-
-    data.update({
-        "wait_for_points": False,
-        "wait_for_address": False,
-        "wait_for_contact": False,
-        "wait_for_comment": False,
-    })
-    data["checkout_total_try"] = total_try
-
-    if row:
-        last_address, last_contact, _ = row
-        data["choosing_saved_delivery"] = True
-        kb = types.InlineKeyboardMarkup(row_width=1)
-        kb.add(types.InlineKeyboardButton(
-            text=tr(chat_id, "✅ Использовать сохранённые данные", "✅ Use saved details"),
-            callback_data="use_last_data",
-        ))
-        kb.add(types.InlineKeyboardButton(
-            text=tr(chat_id, "✏️ Ввести новые данные", "✏️ Enter new details"),
-            callback_data="enter_new_data",
-        ))
-        kb.add(types.InlineKeyboardButton(
-            text=nav_text(chat_id, "cart"),
-            callback_data="back_to_cart",
-        ))
-        kb.add(types.InlineKeyboardButton(
-            text=nav_text(chat_id, "menu"),
-            callback_data="go_back_to_categories",
-        ))
-        saved_data_text = tr(
-            chat_id,
-            "<b>1/3 · Доставка</b>\n\n"
-            "Использовать сохранённые данные?\n\n"
-            f"📍 {html.escape(str(last_address))}\n"
-            f"📱 {html.escape(str(last_contact))}",
-            "<b>1/3 · Delivery</b>\n\n"
-            "Use your saved details?\n\n"
-            f"📍 {html.escape(str(last_address))}\n"
-            f"📱 {html.escape(str(last_contact))}",
-        )
-        render_inline_screen(
-            chat_id,
-            saved_data_text,
-            kb,
-            call,
-            allow_media_edit=False,
-        )
-        return True
-
-    prompt_checkout_address(chat_id, call=call)
-    return False
+    data.update(contact="", comment="", wait_for_points=False, wait_for_address=False,
+                wait_for_contact=False, wait_for_comment=False, checkout_total_try=total_try)
+    return show_saved_delivery(chat_id, call)
 
 
 # ------------------------------------------------------------------------
@@ -8041,37 +8115,49 @@ def handle_expired_saved_delivery_later(call):
     ))
 
 
-@ensure_user
-@bot.callback_query_handler(func=lambda c: c.data == "use_last_data")
-def handle_use_last_data(call):
+def _expired_delivery_choice(call):
+    return bot.answer_callback_query(call.id, tr(
+        call.from_user.id, "Этот выбор устарел. Откройте доставку заново.",
+        "This selection has expired. Open delivery again.",
+    ))
+
+
+@bot.callback_query_handler(func=lambda c: (c.data or "").startswith("saved:")
+                            or c.data in ("use_last_data", "enter_new_data"))
+def handle_saved_delivery(call):
     chat_id = call.from_user.id
-    init_user(chat_id)
-    data = user_data[chat_id]
-    if not call.message or call.message.chat.id != chat_id or not data.pop("choosing_saved_delivery", None):
-        return bot.answer_callback_query(call.id, tr(chat_id, "Этот выбор устарел.", "This selection has expired."))
-    reset_checkout_destination(data)
+    data = user_data.get(chat_id, {})
+    choices = data.get("choosing_saved_delivery")
+    if (not call.message or call.message.chat.id != chat_id
+            or getattr(call.message.chat, "type", "private") != "private"
+            or not data.get("cart") or data.get("order_processing")
+            or not isinstance(choices, dict) or call.data not in choices):
+        return _expired_delivery_choice(call)
+    action, item = choices[call.data]
+    if data.pop("choosing_saved_delivery", None) is not choices:
+        return _expired_delivery_choice(call)
     bot.answer_callback_query(call.id)
-    row = saved_checkout_details(chat_id)
-    if not row:
+    if action == "page":
+        return show_saved_delivery(chat_id, call, page=item)
+    if action == "new":
         return handle_new_checkout_address(chat_id, call)
-    address, contact, place_id = row
-    data.update(wait_for_contact=False, wait_for_comment=False, wait_for_address=True, comment="")
+
+    # Re-read the customer's own records. Page indexes must never select a
+    # different address if deliveries have been added or removed in the meantime.
+    last, contact, history = saved_delivery_options(chat_id)
+    if (action == "last" and item != last) or (action == "pick" and item not in history):
+        return show_saved_delivery(chat_id, call)
+    _, address, place_id = item
+    reset_checkout_destination(data)
+    data.update(wait_for_contact=False, wait_for_comment=False, wait_for_address=True,
+                contact="", comment="")
     if checkout_pin(address):
+        if not contact:
+            disable_inline_keyboard(call)
         return accept_checkout_address(chat_id, address, saved_contact=contact, call=call)
-    # Revalidate saved place IDs too. A different result requires a new confirmation.
     disable_inline_keyboard(call)
-    lookup_checkout_address(chat_id, address, saved_contact=contact, saved_place_id=place_id)
-
-
-@ensure_user
-@bot.callback_query_handler(func=lambda c: c.data == "enter_new_data")
-def handle_enter_new_data(call):
-    chat_id = call.from_user.id
-    init_user(chat_id)
-    if not call.message or call.message.chat.id != chat_id or not user_data[chat_id].pop("choosing_saved_delivery", None):
-        return bot.answer_callback_query(call.id, tr(chat_id, "Этот выбор устарел.", "This selection has expired."))
-    bot.answer_callback_query(call.id)
-    handle_new_checkout_address(chat_id, call)
+    return lookup_checkout_address(chat_id, checkout_address_query(address), original=address,
+                                   saved_contact=contact, saved_place_id=place_id)
 
 
 def handle_new_checkout_address(chat_id, call):
@@ -8356,7 +8442,7 @@ def handle_contact_input(message):
                              reply_markup=types.ReplyKeyboardRemove())
             show_order_review(chat_id)
             return
-        return prompt_checkout_address(chat_id)
+        return ask_saved_or_new_delivery_data(chat_id, data.get("checkout_total_try", 0))
 
     # --- Ввод ника ---
     if text == t(chat_id, "enter_nickname"):
@@ -9146,7 +9232,8 @@ def finalize_order(call):
                 "UPDATE users SET points = COALESCE(points,0) - ? + ?, "
                 "last_address = CASE WHEN ? THEN last_address ELSE ? END, "
                 "last_place_id = CASE WHEN ? THEN last_place_id ELSE ? END, "
-                "last_contact = CASE WHEN ? THEN last_contact ELSE ? END WHERE chat_id = ?",
+                "last_contact = CASE WHEN ? AND NULLIF(TRIM(last_contact), '') IS NOT NULL "
+                "THEN last_contact ELSE ? END WHERE chat_id = ?",
                 (pending_points, pts_earned, preserve_saved, address, preserve_saved, place_id,
                  bool(issue), contact, chat_id),
             )
